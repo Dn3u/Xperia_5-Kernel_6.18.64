@@ -9,6 +9,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/jiffies.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -2795,12 +2796,26 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 
 	usb_gadget_set_state(dwc->gadget, USB_STATE_NOTATTACHED);
 
+	if (!ret && dwc->glue_ops && dwc->glue_ops->unprepare_gadget)
+		dwc->glue_ops->unprepare_gadget(dwc);
+
 	return ret;
 }
 
 static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 {
 	int ret;
+
+	if (dwc->glue_ops && dwc->glue_ops->prepare_gadget &&
+	    READ_ONCE(dwc->gadget_vbus) && dwc->gadget_max_speed >= USB_SPEED_SUPER &&
+	    !(dwc3_readl(dwc, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) &&
+	    (dwc3_readl(dwc, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) {
+		ret = dwc->glue_ops->prepare_gadget(dwc);
+		if (!ret)
+			dwc->maximum_speed = USB_SPEED_SUPER;
+		else
+			dev_warn(dwc->dev, "SuperSpeed PHY unavailable, using USB2: %d\n", ret);
+	}
 
 	/*
 	 * In the Synopsys DWC_usb31 1.90a programming guide section
@@ -2809,8 +2824,11 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 	 * (DCTL.CSftRst) before enabling the run/stop bit.
 	 */
 	ret = dwc3_core_soft_reset(dwc);
-	if (ret)
+	if (ret) {
+		if (dwc->glue_ops && dwc->glue_ops->unprepare_gadget)
+			dwc->glue_ops->unprepare_gadget(dwc);
 		return ret;
+	}
 
 	dwc3_event_buffers_setup(dwc);
 	__dwc3_gadget_start(dwc);
@@ -3160,11 +3178,12 @@ static int dwc3_gadget_vbus_draw(struct usb_gadget *g, unsigned int mA)
 	if (dwc->usb2_phy)
 		return usb_phy_set_power(dwc->usb2_phy, mA);
 
-	if (!dwc->usb_psy)
+	if (!dwc->usb_psy && !dwc->usb_psy_name)
 		return -EOPNOTSUPP;
 
-	dwc->current_limit = mA;
-	schedule_work(&dwc->vbus_draw_work);
+	WRITE_ONCE(dwc->current_limit, mA);
+	WRITE_ONCE(dwc->vbus_draw_deadline, jiffies + 5 * HZ);
+	mod_delayed_work(system_wq, &dwc->vbus_draw_work, 0);
 
 	return 0;
 }
@@ -4920,16 +4939,22 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	if (ret)
 		goto err4;
 
+	if (dwc->glue_ops && dwc->glue_ops->prepare_gadget)
+		dwc->gadget->max_speed = USB_SPEED_SUPER;
+
 	ret = usb_add_gadget(dwc->gadget);
 	if (ret) {
 		dev_err(dwc->dev, "failed to add gadget\n");
 		goto err5;
 	}
 
+	if (dwc->glue_ops && dwc->glue_ops->prepare_gadget && !dwc->gadget_vbus)
+		usb_udc_vbus_handler(dwc->gadget, false);
+
 	if (DWC3_IP_IS(DWC32) && dwc->maximum_speed == USB_SPEED_SUPER_PLUS)
 		dwc3_gadget_set_ssp_rate(dwc->gadget, dwc->max_ssp_rate);
 	else
-		dwc3_gadget_set_speed(dwc->gadget, dwc->maximum_speed);
+		dwc3_gadget_set_speed(dwc->gadget, dwc->gadget->max_speed);
 
 	/* No system wakeup if no gadget driver bound */
 	if (dwc->sys_wakeup)
@@ -4938,6 +4963,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	return 0;
 
 err5:
+	if (dwc->glue_ops && dwc->glue_ops->unprepare_gadget)
+		dwc->glue_ops->unprepare_gadget(dwc);
 	dwc3_gadget_free_endpoints(dwc);
 err4:
 	usb_put_gadget(dwc->gadget);
@@ -4968,6 +4995,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	mutex_destroy(&dwc->connect_mutex);
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
+	if (dwc->glue_ops && dwc->glue_ops->unprepare_gadget)
+		dwc->glue_ops->unprepare_gadget(dwc);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,

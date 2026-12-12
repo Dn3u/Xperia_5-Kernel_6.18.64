@@ -3,6 +3,8 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/dma-mapping.h>
+#include <linux/module.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -13,6 +15,106 @@
 #include "iris_vdec.h"
 #include "iris_venc.h"
 #include "iris_power.h"
+
+/*
+ * On SM8150 Venus (VIDEO.IR.1.2) the firmware validates OUTPUT/OUTPUT2
+ * (capture and split-mode DPB) IOVAs against an output-address boundary near
+ * the top of the non-secure aperture (~0xd0000000).  The attached SMMU uses a
+ * single shared iommu-dma allocator that is top-down within [0, 0xdfffffff].
+ *
+ * FFmpeg's m2m flow allocates the OUTPUT (bitstream) queue and the
+ * firmware-internal BIN/SCRATCH/PERSIST buffers before the CAPTURE queue and
+ * the internal DPBs.  Those early allocations therefore consume the IOVAs
+ * the firmware requires for OUTPUT/OUTPUT2, pushing the later CAPTURE/DPB
+ * allocations down to 0xb/0xc... where the firmware rejects them.
+ *
+ * Reserve the high IOVA region with a throwaway placeholder allocation taken
+ * while the input side is set up, then release it right before the CAPTURE
+ * queue is allocated so the top-down allocator hands the freshly freed high
+ * region to the output buffers instead.  This keeps the device DMA mask
+ * stable for the whole session, unlike the v80/v81 mask-toggling experiment.
+ */
+#define IRIS1_VP9_IOVA_HOLE_SIZE	0x04000000ULL	/* 64 MiB placeholder */
+
+static bool cached_capture;
+module_param(cached_capture, bool, 0444);
+MODULE_PARM_DESC(cached_capture,
+		 "Use cacheable H.264/HEVC/VP9 CAPTURE MMAP buffers on legacy Iris1");
+
+static bool iris1_use_cached_capture(struct iris_inst *inst,
+				     struct vb2_queue *q)
+{
+	return cached_capture &&
+	       inst->core->iris_platform_data->legacy_vpu5 &&
+	       (inst->codec == V4L2_PIX_FMT_H264 ||
+		inst->codec == V4L2_PIX_FMT_HEVC ||
+		inst->codec == V4L2_PIX_FMT_VP9) &&
+	       V4L2_TYPE_IS_CAPTURE(q->type) &&
+	       q->memory == VB2_MEMORY_MMAP;
+}
+
+static bool iris1_vp9_needs_iova_hole(struct iris_inst *inst)
+{
+	return inst->core->iris_platform_data->legacy_vpu5 &&
+	       inst->codec == V4L2_PIX_FMT_VP9;
+}
+
+int iris_vb2_vp9_alloc_high_iova_hole(struct iris_inst *inst)
+{
+	struct iris_core *core = inst->core;
+	size_t size = IRIS1_VP9_IOVA_HOLE_SIZE;
+	dma_addr_t daddr;
+	void *vaddr;
+
+	if (!iris1_vp9_needs_iova_hole(inst) || inst->vp9_iova_hole_size)
+		return 0;
+
+	vaddr = dma_alloc_attrs(core->dev, size, &daddr, GFP_KERNEL,
+			       DMA_ATTR_WRITE_COMBINE);
+	if (!vaddr) {
+		dev_err(core->dev,
+			"Iris1 v85: VP9 IOVA hole alloc of %#zx failed\n",
+			size);
+		return -ENOMEM;
+	}
+
+	inst->vp9_iova_hole_vaddr = vaddr;
+	inst->vp9_iova_hole_daddr = daddr;
+	inst->vp9_iova_hole_size = size;
+
+	dev_dbg(core->dev,
+		 "Iris1 v85: VP9 reserved high IOVA hole %#llx-%#llx (size %#zx)\n",
+		 (unsigned long long)daddr,
+		 (unsigned long long)daddr + size - 1, size);
+
+	return 0;
+}
+
+void iris_vb2_vp9_release_high_iova_hole(struct iris_inst *inst)
+{
+	struct iris_core *core = inst->core;
+	dma_addr_t daddr;
+	void *vaddr;
+	size_t size;
+
+	if (!inst->vp9_iova_hole_size)
+		return;
+
+	vaddr = inst->vp9_iova_hole_vaddr;
+	daddr = inst->vp9_iova_hole_daddr;
+	size = inst->vp9_iova_hole_size;
+
+	inst->vp9_iova_hole_vaddr = NULL;
+	inst->vp9_iova_hole_daddr = 0;
+	inst->vp9_iova_hole_size = 0;
+
+	dma_free_attrs(core->dev, size, vaddr, daddr, DMA_ATTR_WRITE_COMBINE);
+
+	dev_dbg(core->dev,
+		 "Iris1 v85: VP9 released high IOVA hole %#llx-%#llx\n",
+		 (unsigned long long)daddr,
+		 (unsigned long long)daddr + size - 1);
+}
 
 static int iris_check_inst_mbpf(struct iris_inst *inst)
 {
@@ -56,10 +158,12 @@ static int iris_check_session_supported(struct iris_inst *inst)
 	bool found = false;
 	int ret;
 
+	mutex_lock(&core->lock);
 	list_for_each_entry(instance, &core->instances, list) {
 		if (instance == inst)
 			found = true;
 	}
+	mutex_unlock(&core->lock);
 
 	if (!found) {
 		ret = -EINVAL;
@@ -95,6 +199,21 @@ int iris_vb2_buf_init(struct vb2_buffer *vb2)
 	return 0;
 }
 
+static int iris_vb2_reserve_capture(struct iris_inst *inst, enum v4l2_buf_type type)
+{
+	u32 fps;
+
+	if (!V4L2_TYPE_IS_CAPTURE(type) || inst->core_load_reserved)
+		return 0;
+
+	if (inst->domain == DECODER)
+		fps = iris_vdec_get_admission_fps(inst);
+	else
+		fps = max(inst->frame_rate, inst->operating_rate);
+
+	return iris_reserve_core_load(inst, fps);
+}
+
 int iris_vb2_queue_setup(struct vb2_queue *q,
 			 unsigned int *num_buffers, unsigned int *num_planes,
 			 unsigned int sizes[], struct device *alloc_devs[])
@@ -108,6 +227,9 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 
 	mutex_lock(&inst->lock);
 	if (inst->state == IRIS_INST_ERROR) {
+		dev_err_ratelimited(inst->core->dev,
+				    "queue setup rejected: instance is in error state (queue type %u)\n",
+				    q->type);
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -115,34 +237,73 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 	core = inst->core;
 	f = V4L2_TYPE_IS_OUTPUT(q->type) ? inst->fmt_src : inst->fmt_dst;
 
-	if (*num_planes) {
-		if (*num_planes != f->fmt.pix_mp.num_planes ||
-		    sizes[0] < f->fmt.pix_mp.plane_fmt[0].sizeimage)
-			ret = -EINVAL;
+	/*
+	 * FFmpeg's v4l2m2m-copy path maps CAPTURE buffers into the CPU and
+	 * uploads every decoded frame to the display API.  Coherent DMA memory
+	 * is expensive to read on SM8150, especially for 4K60 NV12.  For this
+	 * opt-in Iris1 decode path, allocate cacheable streaming DMA memory
+	 * and let vb2_dma_contig perform the required post-DMA cache maintenance
+	 * before each completed frame is returned to userspace.
+	 *
+	 * Keep this limited to MMAP: imported DMABUF ownership and cache policy
+	 * belong to the exporter.  VP9 keeps its high-IOVA placeholder lifecycle:
+	 * the placeholder is released before these CAPTURE buffers are allocated.
+	 */
+	if (iris1_use_cached_capture(inst, q)) {
+		q->dma_dir = DMA_FROM_DEVICE;
+		q->non_coherent_mem = true;
+		dev_dbg(core->dev,
+			 "Iris1 v100: using cacheable %s CAPTURE MMAP buffers; dynamic power vote starts at %u fps\n",
+			 inst->codec == V4L2_PIX_FMT_H264 ? "H.264" :
+			 inst->codec == V4L2_PIX_FMT_HEVC ? "HEVC" : "VP9",
+			 iris_get_operating_fps(inst));
+	}
+
+	if (*num_planes &&
+	    (*num_planes != f->fmt.pix_mp.num_planes ||
+	     sizes[0] < f->fmt.pix_mp.plane_fmt[0].sizeimage)) {
+		ret = -EINVAL;
 		goto unlock;
 	}
+
+	/* Both REQBUFS and CREATE_BUFS can allocate the initial buffers. */
+	if (vb2_get_num_buffers(q))
+		goto unlock;
 
 	ret = iris_check_session_supported(inst);
 	if (ret)
 		goto unlock;
 
-	if (!inst->once_per_session_set) {
-		inst->once_per_session_set = true;
-
-		ret = core->hfi_ops->session_open(inst);
-		if (ret) {
-			ret = -EINVAL;
-			dev_err(core->dev, "session open failed\n");
-			goto unlock;
-		}
-
-		ret = iris_inst_change_state(inst, IRIS_INST_INIT);
-		if (ret)
-			goto unlock;
+	ret = iris_hfi_session_open(inst);
+	if (ret) {
+		dev_err(core->dev, "session open failed: %d\n", ret);
+		goto unlock;
 	}
 
-	*num_planes = 1;
-	sizes[0] = f->fmt.pix_mp.plane_fmt[0].sizeimage;
+	ret = iris_vb2_reserve_capture(inst, q->type);
+	if (ret)
+		goto unlock;
+
+	/*
+	 * Hold the high IOVA region across input-side allocations so the
+	 * top-down allocator returns high IOVAs to the CAPTURE/DPB buffers
+	 * queued later.  Allocate the placeholder when the OUTPUT queue is
+	 * set up (before bitstream buffers are allocated) and release it on
+	 * the first CAPTURE queue_setup so the released high region is the
+	 * next IOVA handed out by the allocator.
+	 */
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		ret = iris_vb2_vp9_alloc_high_iova_hole(inst);
+		if (ret)
+			goto unlock;
+	} else if (V4L2_TYPE_IS_CAPTURE(q->type)) {
+		iris_vb2_vp9_release_high_iova_hole(inst);
+	}
+
+	if (!*num_planes) {
+		*num_planes = f->fmt.pix_mp.num_planes;
+		sizes[0] = f->fmt.pix_mp.plane_fmt[0].sizeimage;
+	}
 
 unlock:
 	mutex_unlock(&inst->lock);
@@ -170,11 +331,23 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		goto error;
 	}
 
-	iris_scale_power(inst);
-
 	ret = iris_check_session_supported(inst);
 	if (ret)
 		goto error;
+
+	ret = iris_hfi_session_open(inst);
+	if (ret)
+		goto error;
+
+	/* STREAMOFF may release admission while keeping the buffers. */
+	ret = iris_vb2_reserve_capture(inst, q->type);
+	if (ret) {
+		iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
+		mutex_unlock(&inst->lock);
+		return ret;
+	}
+
+	iris_scale_power(inst);
 
 	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		if (inst->domain == DECODER)
@@ -187,8 +360,12 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		else
 			ret = iris_venc_streamon_output(inst);
 	}
-	if (ret)
+	if (ret) {
+		dev_err(inst->core->dev,
+			"Iris1 v119: start_streaming failed queue=%u count=%u state=%u ret=%d\n",
+			q->type, count, inst->state, ret);
 		goto error;
+	}
 
 	buf_type = iris_v4l2_type_to_driver(q->type);
 
@@ -209,8 +386,19 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 		}
 	}
 
-	if (ret)
+	if (ret) {
+		dev_err(inst->core->dev,
+			"Iris1 v119: deferred buffer queue failed queue=%u count=%u state=%u ret=%d\n",
+			q->type, count, inst->state, ret);
 		goto error;
+	}
+
+	/* The queue and control handler share ctx_q_lock for encoders. */
+	if (inst->h264_level_ctrl && inst->codec == V4L2_PIX_FMT_H264 &&
+	    inst->state == IRIS_INST_STREAMING) {
+		inst->h264_level_ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+		__v4l2_ctrl_grab(inst->h264_level_ctrl, true);
+	}
 
 	mutex_unlock(&inst->lock);
 
@@ -231,10 +419,21 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	inst = vb2_get_drv_priv(q);
 
-	if (V4L2_TYPE_IS_CAPTURE(q->type) && inst->state == IRIS_INST_INIT)
+	if (inst->h264_level_ctrl && inst->codec == V4L2_PIX_FMT_H264) {
+		inst->h264_level_ctrl->flags &= ~V4L2_CTRL_FLAG_VOLATILE;
+		__v4l2_ctrl_grab(inst->h264_level_ctrl, false);
+	}
+
+	if (V4L2_TYPE_IS_CAPTURE(q->type) && inst->state == IRIS_INST_INIT) {
+		iris_release_core_load(inst);
 		return;
+	}
 
 	mutex_lock(&inst->lock);
+	if (inst->domain == DECODER && V4L2_TYPE_IS_CAPTURE(q->type)) {
+		iris_vdec_clear_pending_output(inst);
+		inst->dqbuf_crop_valid = false;
+	}
 
 	if (!V4L2_TYPE_IS_OUTPUT(q->type) &&
 	    !V4L2_TYPE_IS_CAPTURE(q->type))
@@ -243,6 +442,27 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 	ret = iris_session_streamoff(inst, q->type);
 	if (ret)
 		goto exit;
+	if (V4L2_TYPE_IS_CAPTURE(q->type)) {
+		struct v4l2_pix_format_mplane *capture = &inst->fmt_dst->fmt.pix_mp;
+		const struct v4l2_pix_format_mplane *coded = &inst->fmt_src->fmt.pix_mp;
+
+		/* STREAMON will program the new coded geometry. Keep the existing
+		 * allocation size, which VPU5 can require even for the smaller
+		 * layout. DECODER_CMD_START leaves both unchanged.
+		 */
+		if (inst->domain == DECODER &&
+		    inst->core->iris_platform_data->legacy_vpu5 &&
+		    (inst->codec == V4L2_PIX_FMT_H264 || inst->codec == V4L2_PIX_FMT_HEVC) &&
+		    inst->sub_state & IRIS_INST_SUB_DRC &&
+		    (capture->pixelformat == V4L2_PIX_FMT_NV12 ||
+		     capture->pixelformat == V4L2_PIX_FMT_P010)) {
+			capture->width = ALIGN(coded->width, 128);
+			capture->height = ALIGN(coded->height, 32);
+			capture->plane_fmt[0].bytesperline =
+				iris_vdec_raw_stride(coded->width, capture->pixelformat);
+		}
+		iris_release_core_load(inst);
+	}
 
 exit:
 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
@@ -284,6 +504,30 @@ int iris_vb2_buf_out_validate(struct vb2_buffer *vb)
 	return 0;
 }
 
+void iris_vb2_buf_finish(struct vb2_buffer *vb)
+{
+	struct v4l2_rect *crop;
+	struct iris_buffer *buf;
+	struct iris_inst *inst;
+
+	if (!V4L2_TYPE_IS_CAPTURE(vb->type))
+		return;
+
+	inst = vb2_get_drv_priv(vb->vb2_queue);
+	if (inst->domain != DECODER)
+		return;
+
+	buf = to_iris_buffer(container_of(vb, struct vb2_v4l2_buffer, vb2_buf));
+	crop = &buf->crop;
+	if (!crop->width || !crop->height)
+		return;
+
+	/* Publish the visible rectangle of the buffer userspace just dequeued;
+	 * G_SELECTION returns it until the next buffer is dequeued. */
+	inst->dqbuf_crop = *crop;
+	inst->dqbuf_crop_valid = true;
+}
+
 void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 {
 	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
@@ -301,7 +545,9 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 	}
 
 	if (vbuf->field == V4L2_FIELD_ANY)
-		vbuf->field = V4L2_FIELD_NONE;
+		vbuf->field = V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type) &&
+			       inst->interlaced ?
+			       V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
 
 	m2m_ctx = inst->m2m_ctx;
 
@@ -317,7 +563,8 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 		     inst->sub_state & IRIS_INST_SUB_DRAIN_LAST)) {
 			vbuf->flags |= V4L2_BUF_FLAG_LAST;
 			vbuf->sequence = inst->sequence_cap++;
-			vbuf->field = V4L2_FIELD_NONE;
+			vbuf->field = inst->interlaced ?
+				V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
 			vb2_set_plane_payload(vb2, 0, 0);
 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 			if (!v4l2_m2m_has_stopped(m2m_ctx)) {
@@ -338,6 +585,8 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
 
 exit:
 	if (ret) {
+		dev_err_ratelimited(inst->core->dev, "QBUF failed: type=%u index=%u ret=%d\n",
+				   vb2->type, vb2->index, ret);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}

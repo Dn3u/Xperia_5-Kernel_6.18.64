@@ -746,6 +746,7 @@ int qcomtee_object_do_invoke_internal(struct qcomtee_object_invoke_ctx *oic,
 {
 	struct qcomtee_msg_callback *cb_msg;
 	struct qcomtee_object *qto;
+	void *callback_response = NULL;
 	int i, ret, errno;
 	u64 res_type;
 
@@ -773,6 +774,11 @@ int qcomtee_object_do_invoke_internal(struct qcomtee_object_invoke_ctx *oic,
 			if (!errno)
 				errno = qcomtee_update_msg(oic);
 			qcomtee_msg_set_result(cb_msg, errno);
+
+			if (!callback_response)
+				callback_response = kmalloc(oic->out_msg.size, GFP_KERNEL);
+			if (callback_response)
+				memcpy(callback_response, cb_msg, oic->out_msg.size);
 		}
 
 		/* Invoke the remote object. */
@@ -835,13 +841,14 @@ int qcomtee_object_do_invoke_internal(struct qcomtee_object_invoke_ctx *oic,
 
 		} else {
 			oic->flags |= QCOMTEE_OIC_FLAG_BUSY;
-			qcomtee_fetch_async_reqs(oic);
+			qcomtee_fetch_async_reqs(oic, NULL);
 			qcomtee_cb_object_invoke(oic, cb_msg);
 		}
 	}
 
-	qcomtee_fetch_async_reqs(oic);
+	qcomtee_fetch_async_reqs(oic, callback_response);
 out:
+	kfree_sensitive(callback_response);
 	qcomtee_msg_buffers_free(oic);
 
 	return ret;

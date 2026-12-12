@@ -6,6 +6,7 @@
 
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/pm_runtime.h>
 #include <linux/types.h>
 
@@ -125,6 +126,66 @@ static struct ipa_uc_mem_area *ipa_uc_shared(struct ipa *ipa)
 	return ipa->mem_virt + offset;
 }
 
+/* Read-only samples. Do not wake a suspended block to take one. */
+void ipa_uc_trace_snapshot(struct ipa *ipa, const char *stage)
+{
+	struct ipa_uc_mem_area *shared;
+	struct device *dev = ipa->dev;
+	u32 mask, status, geometry;
+	u8 command, response, event, hw_state;
+	u16 version;
+
+	if (ipa->version != IPA_VERSION_4_1)
+		return;
+	if (pm_runtime_get_if_active(dev) <= 0) {
+		dev_info(dev, "x5-ipa-uc: %s suspended\n", stage);
+		return;
+	}
+
+	mask = ioread32(ipa->reg_virt + reg_offset(ipa_reg(ipa, IPA_IRQ_EN)));
+	status = ioread32(ipa->reg_virt + reg_offset(ipa_reg(ipa, IPA_IRQ_STTS)));
+	geometry = ioread32(ipa->reg_virt + reg_offset(ipa_reg(ipa, SHARED_MEM_SIZE)));
+	shared = ipa_uc_shared(ipa);
+	command = READ_ONCE(shared->command);
+	response = READ_ONCE(shared->response);
+	event = READ_ONCE(shared->event);
+	hw_state = READ_ONCE(shared->hw_state);
+	version = le16_to_cpu(READ_ONCE(shared->interface_version));
+	dev_info(dev,
+		 "x5-ipa-uc: %s irq_en=%#010x irq_status=%#010x sram_desc=%#010x sram_offset=%#x cmd=%u rsp=%u event=%u state=%u if=%#x proxy=%u loaded=%u\n",
+		 stage, mask, status, geometry, ipa->mem_offset, command,
+		 response, event, hw_state, version, READ_ONCE(ipa->uc_powered),
+		 READ_ONCE(ipa->uc_loaded));
+	pm_runtime_put_autosuspend(dev);
+}
+
+static void ipa_uc_trace_work(struct work_struct *work)
+{
+	struct ipa *ipa = container_of(to_delayed_work(work), struct ipa,
+				       uc_trace_work);
+
+	ipa_uc_trace_snapshot(ipa, "sample");
+	if (--ipa->uc_trace_left)
+		schedule_delayed_work(&ipa->uc_trace_work, msecs_to_jiffies(75));
+}
+
+void ipa_uc_trace_start(struct ipa *ipa)
+{
+	if (ipa->version != IPA_VERSION_4_1)
+		return;
+
+	cancel_delayed_work_sync(&ipa->uc_trace_work);
+	ipa->uc_trace_left = 28;
+	ipa_uc_trace_snapshot(ipa, "before-powerup");
+	schedule_delayed_work(&ipa->uc_trace_work, msecs_to_jiffies(75));
+}
+
+void ipa_uc_trace_stop(struct ipa *ipa)
+{
+	if (ipa->version == IPA_VERSION_4_1)
+		cancel_delayed_work_sync(&ipa->uc_trace_work);
+}
+
 /* Microcontroller event IPA interrupt handler */
 static void ipa_uc_event_handler(struct ipa *ipa)
 {
@@ -186,6 +247,7 @@ void ipa_uc_config(struct ipa *ipa)
 {
 	ipa->uc_powered = false;
 	ipa->uc_loaded = false;
+	INIT_DELAYED_WORK(&ipa->uc_trace_work, ipa_uc_trace_work);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_0);
 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_1);
 }
@@ -195,6 +257,7 @@ void ipa_uc_deconfig(struct ipa *ipa)
 {
 	struct device *dev = ipa->dev;
 
+	ipa_uc_trace_stop(ipa);
 	ipa_interrupt_disable(ipa, IPA_IRQ_UC_1);
 	ipa_interrupt_disable(ipa, IPA_IRQ_UC_0);
 	if (ipa->uc_loaded)

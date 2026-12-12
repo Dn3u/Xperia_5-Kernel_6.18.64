@@ -6,7 +6,10 @@
  * Copyright (C) 2012 ARM Ltd.
  */
 
+#include <linux/io.h>
+#include <linux/init.h>
 #include <linux/acpi.h>
+#include <linux/arm-smccc.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
 #include <linux/stddef.h>
@@ -26,9 +29,13 @@
 #include <linux/panic_notifier.h>
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
+#include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
+#include <linux/sizes.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
+#include <linux/reboot.h>
 #include <linux/sched/task.h>
 #include <linux/scs.h>
 #include <linux/mm.h>
@@ -278,8 +285,207 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+#ifdef CONFIG_XPERIA_BUILTIN_DTB
+#define XPERIA_SCM_BOOT_DLOAD	0x110
+#define XPERIA_SCM_IO_WRITE	0x502
+#define XPERIA_SCM_INFO_AVAIL	0x601
+#define XPERIA_SCM_HALT_SPMI	0x901
+#define XPERIA_SCM_PS_HOLD	0x902
+#define XPERIA_SCM_INTERRUPTED	1
+/* tcsr-boot-misc-detect from the Sony Bahamut board device tree. */
+#define XPERIA_TCSR_BOOT_MISC	0x01fd3000
+#define XPERIA_EDL_MODE		1
+
+static bool xperia_edl_dload_available;
+static bool xperia_edl_tcsr_available;
+static bool xperia_edl_ps_hold_available;
+static bool xperia_edl_halt_spmi_available;
+
+static struct arm_smccc_res xperia_scm_call(bool fast, unsigned int service,
+					    unsigned int nargs, unsigned long arg0,
+					    unsigned long arg1)
+{
+	struct arm_smccc_quirk quirk = { .id = ARM_SMCCC_QUIRK_QCOM_A6 };
+	struct arm_smccc_res res;
+	unsigned long function = ARM_SMCCC_CALL_VAL(fast, ARM_SMCCC_SMC_64,
+						     ARM_SMCCC_OWNER_SIP, service);
+
+	do {
+		arm_smccc_smc_quirk(function, nargs, arg0, arg1, 0, 0, quirk.state.a6,
+				    0, &res, &quirk);
+		function = res.a0;
+	} while (function == XPERIA_SCM_INTERRUPTED);
+
+	return res;
+}
+
+static bool xperia_scm_call_available(unsigned int service)
+{
+	struct arm_smccc_res res;
+	unsigned long arg0 = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
+						ARM_SMCCC_SMC_32,
+						ARM_SMCCC_OWNER_SIP, service);
+
+	res = xperia_scm_call(false, XPERIA_SCM_INFO_AVAIL, 1, arg0, 0);
+	return !res.a0 && res.a1;
+}
+
+static int xperia_edl_prepare(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	const char *cmd = data;
+
+	/* The PMIC reboot notifier reads reboot_mode during restart preparation. */
+	if ((xperia_edl_dload_available || xperia_edl_tcsr_available) &&
+	    action == SYS_RESTART && cmd && !strcmp(cmd, "edl"))
+		reboot_mode = REBOOT_WARM;
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block xperia_edl_prepare_nb = {
+	.notifier_call = xperia_edl_prepare,
+	.priority = 1, /* Before the PMIC reboot notifier. */
+};
+
+static int xperia_edl_restart(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	const char *cmd = data;
+	struct arm_smccc_res res;
+
+	if (!cmd || strcmp(cmd, "edl"))
+		return NOTIFY_DONE;
+
+	/* SCM device shutdown has already cleared its normal dump flags. */
+	if (xperia_edl_dload_available) {
+		res = xperia_scm_call(true, XPERIA_SCM_BOOT_DLOAD, 2,
+				      XPERIA_EDL_MODE, 0);
+	} else if (xperia_edl_tcsr_available) {
+		res = xperia_scm_call(true, XPERIA_SCM_IO_WRITE, 2,
+				      XPERIA_TCSR_BOOT_MISC, XPERIA_EDL_MODE);
+	} else {
+		pr_warn("xperia: firmware has no emergency-download selector\n");
+		return NOTIFY_DONE;
+	}
+	if (res.a0) {
+		pr_warn("xperia: firmware rejected EDL request (%ld)\n",
+			(long)res.a0);
+		return NOTIFY_DONE;
+	}
+
+	if (xperia_edl_ps_hold_available) {
+		/* Use the firmware reset path used by the Sony vendor kernel. */
+		if (xperia_edl_halt_spmi_available)
+			xperia_scm_call(true, XPERIA_SCM_HALT_SPMI, 1, 0, 0);
+		res = xperia_scm_call(true, XPERIA_SCM_PS_HOLD, 1, 0, 0);
+		pr_warn("xperia: EDL PS_HOLD returned (%ld), falling back to PSCI\n",
+			(long)res.a0);
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block xperia_edl_restart_nb = {
+	.notifier_call = xperia_edl_restart,
+	.priority = 130, /* Before PSCI's priority of 129. */
+};
+
+static int __init xperia_register_edl_restart(void)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("sony,bahamut-generic"))
+		return 0;
+
+	xperia_edl_dload_available = xperia_scm_call_available(XPERIA_SCM_BOOT_DLOAD);
+	if (!xperia_edl_dload_available)
+		xperia_edl_tcsr_available = xperia_scm_call_available(XPERIA_SCM_IO_WRITE);
+	xperia_edl_ps_hold_available = xperia_scm_call_available(XPERIA_SCM_PS_HOLD);
+	xperia_edl_halt_spmi_available = xperia_scm_call_available(XPERIA_SCM_HALT_SPMI);
+
+	ret = register_reboot_notifier(&xperia_edl_prepare_nb);
+	if (ret)
+		return ret;
+
+	ret = register_restart_handler(&xperia_edl_restart_nb);
+	if (ret)
+		unregister_reboot_notifier(&xperia_edl_prepare_nb);
+
+	return ret;
+}
+device_initcall(xperia_register_edl_restart);
+
+static bool __init xperia_bootarg_present(const char *args, const char *token)
+{
+	const char *match;
+	size_t len = strlen(token);
+
+	for (match = strstr(args, token); match; match = strstr(match + 1, token)) {
+		if ((match == args || match[-1] == ' ') &&
+		    (!match[len] || match[len] == ' '))
+			return true;
+	}
+
+	return false;
+}
+
+enum xperia_firmware_boot {
+	XPERIA_BOOT_DEFAULT,
+	XPERIA_BOOT_CHARGER,
+	XPERIA_BOOT_POWER_KEY,
+	XPERIA_BOOT_USB_RESET,
+};
+
+static enum xperia_firmware_boot __init
+xperia_firmware_boot_mode(phys_addr_t dt_phys)
+{
+	const char *args;
+	unsigned int pages;
+	int chosen, len, size = 0;
+	void *fdt;
+	enum xperia_firmware_boot mode = XPERIA_BOOT_DEFAULT;
+
+	if (!dt_phys || !IS_ALIGNED(dt_phys, MIN_FDT_ALIGN))
+		return XPERIA_BOOT_DEFAULT;
+	fdt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+	if (!fdt) {
+		/* The fixmap helper maps the first page before checking the header. */
+		clear_fixmap(FIX_FDT);
+		return XPERIA_BOOT_DEFAULT;
+	}
+	pages = DIV_ROUND_UP(offset_in_page(dt_phys) + size, PAGE_SIZE);
+	pages = max(pages, 1U);
+	if (fdt_check_header(fdt))
+		goto unmap;
+	chosen = fdt_path_offset(fdt, "/chosen");
+	if (chosen < 0)
+		goto unmap;
+	args = fdt_getprop(fdt, chosen, "bootargs", &len);
+	if (!args || len <= 0 || args[len - 1])
+		goto unmap;
+
+	if (xperia_bootarg_present(args, "androidboot.mode=charger"))
+		mode = XPERIA_BOOT_CHARGER;
+	else if (xperia_bootarg_present(args, "startup=0x00000001"))
+		mode = XPERIA_BOOT_POWER_KEY;
+	/* Sony reports a hard reset with USB present for fastboot reboot. */
+	else if (xperia_bootarg_present(args, "startup=0x00008004"))
+		mode = XPERIA_BOOT_USB_RESET;
+unmap:
+	/* setup_machine_fdt() will reuse this window for the built-in tree. */
+	while (pages--)
+		clear_fixmap(FIX_FDT - pages);
+	return mode;
+}
+#endif
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
+#ifdef CONFIG_XPERIA_BUILTIN_DTB
+	enum xperia_firmware_boot firmware_boot;
+#endif
+
 	setup_initial_init_mm(_text, _etext, _edata, _end);
 
 	*cmdline_p = boot_command_line;
@@ -289,7 +495,24 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	early_fixmap_init();
 	early_ioremap_init();
 
+#ifdef CONFIG_XPERIA_BUILTIN_DTB
+	{
+		extern char __xperia_dtb_start[];
+		/* Keep the board description and carry over the firmware boot mode. */
+		firmware_boot = xperia_firmware_boot_mode(__fdt_pointer);
+		__fdt_pointer = __pa_symbol(__xperia_dtb_start);
+		pr_info("xperia: using built-in device tree");
+	}
+#endif
 	setup_machine_fdt(__fdt_pointer);
+#ifdef CONFIG_XPERIA_BUILTIN_DTB
+	if (firmware_boot == XPERIA_BOOT_CHARGER)
+		strlcat(boot_command_line, " androidboot.mode=charger", COMMAND_LINE_SIZE);
+	else if (firmware_boot == XPERIA_BOOT_POWER_KEY)
+		strlcat(boot_command_line, " x5.firmware_power_key=1", COMMAND_LINE_SIZE);
+	else if (firmware_boot == XPERIA_BOOT_USB_RESET)
+		strlcat(boot_command_line, " x5.firmware_usb_reset=1", COMMAND_LINE_SIZE);
+#endif
 
 	/*
 	 * Initialise the static keys early as they may be enabled by the
@@ -434,3 +657,20 @@ static int __init check_mmu_enabled_at_boot(void)
 	return 0;
 }
 device_initcall_sync(check_mmu_enabled_at_boot);
+
+/* X5: wipe the bootloader splash so the panel does not keep showing
+ * the white/striped image until the DRM driver takes over. */
+#define X5_SPLASH_PHYS 0x9c000000UL
+#define X5_SPLASH_SIZE (1080UL * 2520UL * 4UL)
+
+static int __init x5_clear_splash(void)
+{
+	void __iomem *fb = ioremap(X5_SPLASH_PHYS, X5_SPLASH_SIZE);
+	if (!fb)
+		return 0;
+	memset_io(fb, 0, X5_SPLASH_SIZE);
+	iounmap(fb);
+	pr_info("X5: cleared bootloader splash\n");
+	return 0;
+}
+early_initcall(x5_clear_splash);

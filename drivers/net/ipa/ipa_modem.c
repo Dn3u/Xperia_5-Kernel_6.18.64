@@ -9,6 +9,7 @@
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
 #include <linux/netdevice.h>
+#include <linux/moduleparam.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
 #include <net/pkt_sched.h>
@@ -452,6 +453,9 @@ out_power_put:
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
+static bool x5_advertise_ipa_clock;
+module_param_named(x5_advertise_ipa_clock, x5_advertise_ipa_clock, bool, 0600);
+
 static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 			    void *data)
 {
@@ -463,14 +467,20 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 	case QCOM_SSR_BEFORE_POWERUP:
 		dev_info(dev, "received modem starting event\n");
 		ipa_uc_power(ipa);
+		ipa_uc_trace_start(ipa);
 		ipa_smp2p_notify_reset(ipa);
+		if (x5_advertise_ipa_clock)
+			ipa_smp2p_advertise_clock(ipa);
 		break;
 
 	case QCOM_SSR_AFTER_POWERUP:
+		ipa_uc_trace_snapshot(ipa, "after-powerup");
 		dev_info(dev, "received modem running event\n");
 		break;
 
 	case QCOM_SSR_BEFORE_SHUTDOWN:
+		ipa_uc_trace_stop(ipa);
+		ipa_uc_trace_snapshot(ipa, "before-shutdown");
 		dev_info(dev, "received modem %s event\n",
 			 notify_data->crashed ? "crashed" : "stopping");
 		if (ipa->setup_complete)
@@ -478,6 +488,7 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 		break;
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
+		ipa_smp2p_clear_advertised_clock(ipa);
 		dev_info(dev, "received modem offline event\n");
 		break;
 

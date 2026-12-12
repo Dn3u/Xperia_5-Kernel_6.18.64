@@ -14,6 +14,8 @@
 #include <linux/string_choices.h>
 #include <drm/display/drm_dp_aux_bus.h>
 #include <drm/display/drm_hdmi_audio_helper.h>
+#include <drm/display/drm_hdmi_helper.h>
+#include <drm/drm_property.h>
 #include <drm/drm_edid.h>
 
 #include "msm_drv.h"
@@ -511,6 +513,8 @@ static int msm_dp_display_notify_disconnect(struct device *dev)
 static void msm_dp_display_handle_video_request(struct msm_dp_display_private *dp)
 {
 	if (dp->link->sink_request & DP_TEST_LINK_VIDEO_PATTERN) {
+		if (dp->panel->msm_dp_mode.color.vsc_enabled)
+			return;
 		dp->panel->video_test = true;
 		msm_dp_link_send_test_response(dp->link);
 	}
@@ -819,6 +823,93 @@ error:
 	return rc;
 }
 
+bool msm_dp_has_static_hdr(const struct msm_dp *dp)
+{
+	return !dp->is_edp &&
+	       of_device_is_compatible(dp->pdev->dev.of_node, "qcom,sm8150-dp");
+}
+
+int msm_dp_check_color(struct msm_dp *msm_dp_display,
+		       const struct drm_crtc_state *crtc,
+		       const struct drm_connector_state *conn,
+		       struct msm_dp_color_state *color)
+{
+	struct msm_dp_display_private *dp =
+		container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	const struct drm_display_info *info = &conn->connector->display_info;
+	const struct hdr_static_metadata *sink = &info->hdr_sink_metadata.hdmi_type1;
+	const struct drm_display_mode *mode = &crtc->adjusted_mode;
+	const struct hdr_output_metadata *metadata;
+	struct drm_dp_vsc_sdp vsc = {
+		.sdp_type = DP_SDP_VSC,
+		.revision = 0x05,
+		.length = 0x13,
+		.pixelformat = DP_PIXELFORMAT_RGB,
+		.colorimetry = DP_COLORIMETRY_BT2020_RGB,
+		.dynamic_range = DP_DYNAMIC_RANGE_VESA,
+		.content_type = DP_CONTENT_TYPE_GRAPHICS,
+	};
+	struct hdmi_drm_infoframe hdr;
+	u8 buf[HDMI_INFOFRAME_HEADER_SIZE + HDMI_DRM_INFOFRAME_SIZE];
+	u64 budget = dp->panel->link_info.num_lanes * dp->panel->link_info.rate * 8ULL;
+	int ret;
+
+	color->max_bpc = conn->max_requested_bpc ?: 10;
+	if (!conn->hdr_output_metadata && conn->colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
+		return 0;
+
+	if (conn->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB ||
+	    !dp->panel->vsc_sdp_supported || drm_mode_is_420_only(info, mode))
+		return -EINVAL;
+
+	/* For wide-gamut SDR, retain the best RGB depth that fits. */
+	vsc.bpc = min3((unsigned int)(info->bpc ?: 8),
+		       (unsigned int)color->max_bpc, 10U);
+	vsc.bpc = round_down(vsc.bpc, 2);
+	while (vsc.bpc >= 8 && mode->clock * vsc.bpc * 3ULL > budget)
+		vsc.bpc -= 2;
+	if (vsc.bpc < 8)
+		return -EINVAL;
+	color->max_bpc = vsc.bpc;
+
+	if (conn->hdr_output_metadata) {
+		if (vsc.bpc != 10 || dp->panel->hw_revision < DP_HW_VERSION_1_0 ||
+		    conn->hdr_output_metadata->length != sizeof(*metadata))
+			return -EINVAL;
+
+		metadata = conn->hdr_output_metadata->data;
+		if (metadata->metadata_type != HDMI_STATIC_METADATA_TYPE1 ||
+		    metadata->hdmi_metadata_type1.metadata_type != HDMI_STATIC_METADATA_TYPE1 ||
+		    metadata->hdmi_metadata_type1.eotf != HDMI_EOTF_SMPTE_ST2084 ||
+		    !(sink->metadata_type & BIT(HDMI_STATIC_METADATA_TYPE1)) ||
+		    !(sink->eotf & BIT(HDMI_EOTF_SMPTE_ST2084)))
+			return -EINVAL;
+
+		ret = drm_hdmi_infoframe_set_hdr_metadata(&hdr, conn);
+		if (ret)
+			return ret;
+		ret = hdmi_drm_infoframe_pack_only(&hdr, buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
+
+		color->hdr_sdp.sdp_header.HB1 = HDMI_INFOFRAME_TYPE_DRM;
+		color->hdr_sdp.sdp_header.HB2 = 0x1d;
+		color->hdr_sdp.sdp_header.HB3 = 0x13 << 2;
+		color->hdr_sdp.db[0] = hdr.version;
+		color->hdr_sdp.db[1] = hdr.length;
+		memcpy(&color->hdr_sdp.db[2], buf + HDMI_INFOFRAME_HEADER_SIZE,
+		       HDMI_DRM_INFOFRAME_SIZE);
+		color->hdr_enabled = true;
+	}
+
+	ret = drm_dp_vsc_sdp_pack(&vsc, &color->vsc_sdp);
+	if (ret < 0)
+		return ret;
+	color->vsc_enabled = true;
+
+	return 0;
+}
+
 static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 			       struct msm_dp_display_mode *mode)
 {
@@ -828,6 +919,15 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 
 	drm_mode_copy(&dp->panel->msm_dp_mode.drm_mode, &mode->drm_mode);
 	dp->panel->msm_dp_mode.bpp = mode->bpp;
+	dp->panel->msm_dp_mode.color = mode->color;
+	if (mode->color.max_bpc)
+		dp->panel->msm_dp_mode.bpp =
+			min_t(u32, mode->bpp, mode->color.max_bpc * 3);
+	if (mode->color.vsc_enabled) {
+		/* The checked depth and color packet must agree. */
+		dp->panel->video_test = false;
+		dp->panel->msm_dp_mode.bpp = mode->color.max_bpc * 3;
+	}
 	dp->panel->msm_dp_mode.out_fmt_is_yuv_420 = mode->out_fmt_is_yuv_420;
 	msm_dp_panel_init_panel_info(dp->panel);
 	return 0;
@@ -874,6 +974,20 @@ static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
 	return 0;
 }
 
+static void msm_dp_display_stop_audio(struct msm_dp_display_private *dp)
+{
+	struct msm_dp *display = &dp->msm_dp_display;
+
+	if (!display->audio_enabled)
+		return;
+
+	msm_dp_display_handle_plugged_change(display, false);
+	if (!wait_for_completion_timeout(&dp->audio_comp, HZ * 5))
+		DRM_ERROR("audio comp timeout\n");
+
+	display->audio_enabled = false;
+}
+
 static int msm_dp_display_disable(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
@@ -881,16 +995,7 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp)
 	if (!msm_dp_display->power_on)
 		return 0;
 
-	/* wait only if audio was enabled */
-	if (msm_dp_display->audio_enabled) {
-		/* signal the disconnect event */
-		msm_dp_display_handle_plugged_change(msm_dp_display, false);
-		if (!wait_for_completion_timeout(&dp->audio_comp,
-				HZ * 5))
-			DRM_ERROR("audio comp timeout\n");
-	}
-
-	msm_dp_display->audio_enabled = false;
+	msm_dp_display_stop_audio(dp);
 
 	if (dp->link->sink_count == 0) {
 		/*
@@ -1517,10 +1622,22 @@ void __exit msm_dp_unregister(void)
 	platform_driver_unregister(&msm_dp_display_driver);
 }
 
+void msm_dp_set_color_flush(struct msm_dp *msm_dp_display, bool needs_flush)
+{
+	struct msm_dp_display_private *dp =
+		container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+
+	dp->panel->color_needs_flush = needs_flush;
+}
+
 bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
 			       const struct drm_display_mode *mode)
 {
-	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
+	const struct msm_dp_display_private *dp =
+		container_of(msm_dp_display, const struct msm_dp_display_private, msm_dp_display);
+
+	return dp->panel->color_needs_flush ||
+		drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
 }
 
 bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
@@ -1612,6 +1729,15 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 		return;
 	}
 
+	if (!dp->is_edp) {
+		struct drm_bridge_state *bridge_state =
+			drm_atomic_get_new_bridge_state(state, drm_bridge);
+
+		if (bridge_state)
+			msm_dp_display->msm_dp_mode.color =
+				to_msm_dp_bridge_state(bridge_state)->color;
+	}
+
 	rc = msm_dp_display_set_mode(dp, &msm_dp_display->msm_dp_mode);
 	if (rc) {
 		DRM_ERROR("Failed to perform a mode set, rc=%d\n", rc);
@@ -1626,7 +1752,12 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
 		force_link_train = true;
 	}
 
-	msm_dp_display_enable(msm_dp_display, force_link_train);
+	rc = msm_dp_display_enable(msm_dp_display, force_link_train);
+	if (rc) {
+		drm_err(dp->drm_dev, "DP stream enable failed: %d\n", rc);
+		mutex_unlock(&msm_dp_display->event_mutex);
+		return;
+	}
 
 	rc = msm_dp_display_post_enable(dp);
 	if (rc) {
@@ -1663,6 +1794,13 @@ void msm_dp_bridge_atomic_disable(struct drm_bridge *drm_bridge,
 	 */
 	if (!dp->power_on)
 		return;
+
+	/* The DSP needs a running DP stream while the audio port stops. */
+	if (msm_dp_has_static_hdr(dp)) {
+		mutex_lock(&msm_dp_display->event_mutex);
+		msm_dp_display_stop_audio(msm_dp_display);
+		mutex_unlock(&msm_dp_display->event_mutex);
+	}
 
 	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
 }

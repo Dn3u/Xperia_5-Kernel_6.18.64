@@ -160,6 +160,8 @@ msm_gem_vm_free(struct drm_gpuvm *gpuvm)
 {
 	struct msm_gem_vm *vm = container_of(gpuvm, struct msm_gem_vm, base);
 
+	if (drm_mm_node_allocated(&vm->boot_scanout))
+		drm_mm_remove_node(&vm->boot_scanout);
 	drm_mm_takedown(&vm->mm);
 	if (vm->mmu)
 		vm->mmu->funcs->destroy(vm->mmu);

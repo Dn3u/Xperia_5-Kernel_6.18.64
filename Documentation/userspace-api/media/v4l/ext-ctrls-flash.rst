@@ -106,6 +106,10 @@ Flash Control IDs
     control may not be possible in presence of some faults. See
     V4L2_CID_FLASH_FAULT.
 
+``V4L2_CID_FLASH_STROBE_OE (boolean)``
+    Enable the hardware strobe output of a device such as an image sensor.
+    The flash controller uses external strobe mode to receive that signal.
+
 ``V4L2_CID_FLASH_STROBE_STOP (button)``
     Stop flash strobe immediately.
 

@@ -611,6 +611,8 @@ struct snd_soc_ops {
 	void (*shutdown)(struct snd_pcm_substream *);
 	int (*hw_params)(struct snd_pcm_substream *, struct snd_pcm_hw_params *);
 	int (*hw_free)(struct snd_pcm_substream *);
+	/* Allow preparation of an unavailable link to be a no-op. */
+	bool (*should_prepare)(struct snd_pcm_substream *);
 	int (*prepare)(struct snd_pcm_substream *);
 	int (*trigger)(struct snd_pcm_substream *, int);
 };
@@ -759,6 +761,9 @@ struct snd_soc_dai_link {
 	 */
 	enum snd_soc_trigger_order trigger_start;
 	enum snd_soc_trigger_order trigger_stop;
+
+	/* Prepare codec DAIs before CPU DAIs for this link. */
+	unsigned int prepare_codec_first:1;
 
 	/* Mark this pcm with non atomic ops */
 	unsigned int nonatomic:1;

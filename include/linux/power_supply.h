@@ -277,6 +277,8 @@ struct power_supply_desc {
 	 */
 	int (*property_is_writeable)(struct power_supply *psy,
 				     enum power_supply_property psp);
+	/* Optional setup before device_add() exposes any properties. */
+	int (*init)(struct power_supply *psy);
 	void (*external_power_changed)(struct power_supply *psy);
 
 	/*

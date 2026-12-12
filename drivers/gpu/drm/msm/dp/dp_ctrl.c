@@ -338,8 +338,9 @@ static void msm_dp_setup_peripheral_flush(struct msm_dp_ctrl_private *ctrl)
 	u32 mainlink_ctrl;
 
 	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+	mainlink_ctrl &= ~DP_MAINLINK_CTRL_FLUSH_MODE_MASK;
 
-	if (ctrl->hw_revision >= DP_HW_VERSION_1_2)
+	if (ctrl->hw_revision >= DP_HW_VERSION_1_2 && !ctrl->panel->color_needs_flush)
 		mainlink_ctrl |= DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE;
 	else
 		mainlink_ctrl |= DP_MAINLINK_FLUSH_MODE_UPDATE_SDP;
@@ -445,12 +446,14 @@ static void msm_dp_ctrl_configure_source_params(struct msm_dp_ctrl_private *ctrl
 	msm_dp_ctrl_config_ctrl(ctrl);
 
 	test_bits_depth = msm_dp_link_get_test_bits_depth(ctrl->link, ctrl->panel->msm_dp_mode.bpp);
-	colorimetry_cfg = msm_dp_link_get_colorimetry_config(ctrl->link);
+	colorimetry_cfg = ctrl->panel->msm_dp_mode.color.vsc_enabled ?
+		DP_MISC0_COLORIMERY_CFG_LEGACY_RGB :
+		msm_dp_link_get_colorimetry_config(ctrl->link);
 
 	misc_val = msm_dp_read_link(ctrl, REG_DP_MISC1_MISC0);
 
-	/* clear bpp bits */
-	misc_val &= ~(0x07 << DP_MISC0_TEST_BITS_DEPTH_SHIFT);
+	misc_val &= ~(GENMASK(4, DP_MISC0_COLORIMETRY_CFG_SHIFT) |
+		      (0x07 << DP_MISC0_TEST_BITS_DEPTH_SHIFT));
 	misc_val |= colorimetry_cfg << DP_MISC0_COLORIMETRY_CFG_SHIFT;
 	misc_val |= test_bits_depth << DP_MISC0_TEST_BITS_DEPTH_SHIFT;
 	/* Configure clock to synchronous mode */
@@ -2513,6 +2516,11 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, bool force_link_train
 	/* stop txing train pattern to end link training */
 	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
 
+	if (ctrl->panel->msm_dp_mode.color.vsc_enabled &&
+	    pixel_rate_orig * ctrl->panel->msm_dp_mode.bpp * 1ULL >
+	    ctrl->link->link_params.rate * ctrl->link->link_params.num_lanes * 8ULL)
+		return -EINVAL;
+
 	/*
 	 * Set up transfer unit values and set controller state to send
 	 * video.
@@ -2552,6 +2560,8 @@ void msm_dp_ctrl_off_link_stream(struct msm_dp_ctrl *msm_dp_ctrl)
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 	phy = ctrl->phy;
 
+	if (ctrl->link_clks_on)
+		msm_dp_panel_disable_hdr_sdp(ctrl->panel);
 	msm_dp_panel_disable_vsc_sdp(ctrl->panel);
 
 	/* set dongle to D3 (power off) mode */
@@ -2607,6 +2617,8 @@ void msm_dp_ctrl_off(struct msm_dp_ctrl *msm_dp_ctrl)
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 	phy = ctrl->phy;
 
+	if (ctrl->link_clks_on)
+		msm_dp_panel_disable_hdr_sdp(ctrl->panel);
 	msm_dp_panel_disable_vsc_sdp(ctrl->panel);
 
 	msm_dp_ctrl_mainlink_disable(ctrl);

@@ -3,6 +3,8 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/of.h>
+
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
@@ -483,6 +485,21 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (IS_ERR(connector)) {
 		DRM_ERROR("Unable to create bridge connector\n");
 		return PTR_ERR(connector);
+	}
+
+	/* Only this fixed panel has a DPU sink conversion profile. */
+	if (of_device_is_compatible(msm_dsi->next_bridge->of_node,
+				    "sony,bahamut-panel")) {
+		ret = drm_mode_create_dp_colorspace_property(connector,
+					BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
+		if (ret)
+			return ret;
+		ret = drm_connector_attach_colorspace_property(connector);
+		if (ret)
+			return ret;
+		ret = drm_connector_attach_hdr_output_metadata_property(connector);
+		if (ret)
+			return ret;
 	}
 
 	ret = drm_connector_attach_encoder(connector, encoder);

@@ -2546,3 +2546,14 @@ source "drivers/acpi/Kconfig"
 source "arch/arm64/kvm/Kconfig"
 
 source "kernel/livepatch/Kconfig"
+
+
+config XPERIA_BUILTIN_DTB
+	bool "Force a built-in device tree (Xperia bring-up)"
+	depends on ARM64
+	help
+	  Use a device tree blob compiled into the kernel image instead of the one
+	  passed by the bootloader. Sony xboot on kumano/bahamut rejects a non-stock
+	  appended DTB, so the boot image keeps the stock DTB while the kernel runs
+	  with mainline nodes. Bring-up hack, not for upstream.
+

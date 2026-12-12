@@ -189,6 +189,8 @@ struct qcom_swrm_ctrl {
 	struct completion enumeration;
 	/* Port alloc/free lock */
 	struct mutex port_lock;
+	/* Serialize each indirect AHB address/data transaction. */
+	struct mutex ahb_lock;
 	struct clk *hclk;
 	int irq;
 	unsigned int version;
@@ -283,18 +285,15 @@ static int qcom_swrm_ahb_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 	struct regmap *wcd_regmap = ctrl->regmap;
 	int ret;
 
-	/* pg register + offset */
+	mutex_lock(&ctrl->ahb_lock);
 	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_RD_ADDR_0,
-			  (u8 *)&reg, 4);
-	if (ret < 0)
-		return SDW_CMD_FAIL;
+				&reg, sizeof(reg));
+	if (!ret)
+		ret = regmap_bulk_read(wcd_regmap, SWRM_AHB_BRIDGE_RD_DATA_0,
+				       val, sizeof(*val));
+	mutex_unlock(&ctrl->ahb_lock);
 
-	ret = regmap_bulk_read(wcd_regmap, SWRM_AHB_BRIDGE_RD_DATA_0,
-			       val, 4);
-	if (ret < 0)
-		return SDW_CMD_FAIL;
-
-	return SDW_CMD_OK;
+	return ret ? SDW_CMD_FAIL : SDW_CMD_OK;
 }
 
 static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
@@ -302,19 +301,16 @@ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
 {
 	struct regmap *wcd_regmap = ctrl->regmap;
 	int ret;
-	/* pg register + offset */
+
+	mutex_lock(&ctrl->ahb_lock);
 	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_WR_DATA_0,
-			  (u8 *)&val, 4);
-	if (ret)
-		return SDW_CMD_FAIL;
+				&val, sizeof(val));
+	if (!ret)
+		ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_WR_ADDR_0,
+					&reg, sizeof(reg));
+	mutex_unlock(&ctrl->ahb_lock);
 
-	/* write address register */
-	ret = regmap_bulk_write(wcd_regmap, SWRM_AHB_BRIDGE_WR_ADDR_0,
-			  (u8 *)&reg, 4);
-	if (ret)
-		return SDW_CMD_FAIL;
-
-	return SDW_CMD_OK;
+	return ret ? SDW_CMD_FAIL : SDW_CMD_OK;
 }
 
 static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
@@ -393,12 +389,9 @@ static int swrm_wait_for_wr_fifo_avail(struct qcom_swrm_ctrl *ctrl)
 		usleep_range(500, 510);
 	} while (fifo_retry_count--);
 
-	if (fifo_outstanding_cmds == ctrl->wr_fifo_depth) {
-		dev_err_ratelimited(ctrl->dev, "%s err write overflow\n", __func__);
-		return -EIO;
-	}
-
-	return 0;
+	dev_err_ratelimited(ctrl->dev, "%s: write FIFO still full (%u/%u)\n",
+			    __func__, fifo_outstanding_cmds, ctrl->wr_fifo_depth);
+	return -EIO;
 }
 
 static bool swrm_wait_for_wr_fifo_done(struct qcom_swrm_ctrl *ctrl)
@@ -487,7 +480,8 @@ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
 	 * Check for outstanding cmd wrt. write fifo depth to avoid
 	 * overflow as read will also increase write fifo cnt.
 	 */
-	swrm_wait_for_wr_fifo_avail(ctrl);
+	if (swrm_wait_for_wr_fifo_avail(ctrl))
+		return SDW_CMD_FAIL_OTHER;
 
 	/* wait for FIFO RD to complete to avoid overflow */
 	usleep_range(100, 105);
@@ -510,6 +504,8 @@ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
 				usleep_range(500, 505);
 				ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CMD,
 						SWRM_CMD_FIFO_FLUSH);
+				if (swrm_wait_for_wr_fifo_avail(ctrl))
+					return SDW_CMD_FAIL_OTHER;
 				ctrl->reg_write(ctrl,
 						ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD],
 						val);
@@ -614,13 +610,10 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 
 		sdw_extract_slave_id(bus, addr, &id);
 		found = false;
-		ctrl->clock_stop_not_supported = false;
 		/* Now compare with entries */
 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
 			if (sdw_compare_devid(slave, id) == 0) {
 				qcom_swrm_set_slave_dev_num(bus, slave, i);
-				if (slave->prop.clk_stop_mode1)
-					ctrl->clock_stop_not_supported = true;
 
 				found = true;
 				break;
@@ -1201,6 +1194,7 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 				else
 					pn = find_first_zero_bit(port_mask, maxport);
 
+
 				if (pn >= maxport) {
 					dev_err(ctrl->dev, "All ports busy\n");
 					ret = -EBUSY;
@@ -1482,6 +1476,25 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
 DEFINE_SHOW_ATTRIBUTE(swrm_reg);
 #endif
 
+static int qcom_swrm_wait_for_slave(struct device *dev, void *data)
+{
+	struct sdw_slave *slave;
+	unsigned long now, deadline = *(unsigned long *)data;
+
+	if (!dev->of_node)
+		return 0;
+
+	slave = dev_to_sdw_dev(dev);
+	now = jiffies;
+	if (!completion_done(&slave->initialization_complete) &&
+	    time_before(now, deadline))
+		wait_for_completion_timeout(&slave->initialization_complete,
+					    deadline - now);
+
+
+	return 0;
+}
+
 static int qcom_swrm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1506,6 +1519,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 #else
 	if (false) {
 #endif
+		mutex_init(&ctrl->ahb_lock);
 		ctrl->reg_read = qcom_swrm_ahb_reg_read;
 		ctrl->reg_write = qcom_swrm_ahb_reg_write;
 		ctrl->regmap = dev_get_regmap(dev->parent, NULL);
@@ -1615,6 +1629,17 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	qcom_swrm_init(ctrl);
 	wait_for_completion_timeout(&ctrl->enumeration,
 				    msecs_to_jiffies(TIMEOUT_MS));
+	/*
+	 * The first attachment can signal enumeration while other codecs are
+	 * still at address zero. On the WCD bridge let the known devices
+	 * finish initialization before the sound card can touch their mixers.
+	 */
+	if (!ctrl->mmio) {
+		unsigned long deadline = jiffies + msecs_to_jiffies(TIMEOUT_MS);
+
+		device_for_each_child(ctrl->bus.dev, &deadline, qcom_swrm_wait_for_slave);
+	}
+
 	ret = qcom_swrm_register_dais(ctrl);
 	if (ret)
 		goto err_master_add;
@@ -1718,12 +1743,30 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static bool __maybe_unused swrm_requires_reset(struct sdw_bus *bus)
+{
+	struct sdw_slave *slave;
+
+	guard(mutex)(&bus->bus_lock);
+	list_for_each_entry(slave, &bus->slaves, node) {
+		if (READ_ONCE(slave->prop.clk_stop_mode1))
+			return true;
+	}
+
+	return false;
+}
+
 static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret;
 
 	swrm_wait_for_wr_fifo_done(ctrl);
+	/*
+	 * A powered-down slave may be absent from enumeration. Use the
+	 * registered capabilities and keep the same mode for resume.
+	 */
+	ctrl->clock_stop_not_supported = swrm_requires_reset(&ctrl->bus);
 	if (!ctrl->clock_stop_not_supported) {
 		/* Mask bus clash interrupt */
 		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;

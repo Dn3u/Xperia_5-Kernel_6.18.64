@@ -711,8 +711,10 @@ int msm_csiphy_subdev_init(struct camss *camss,
 			return -ENOMEM;
 	}
 
-	for (i = 0; i < csiphy->num_supplies; i++)
+	for (i = 0; i < csiphy->num_supplies; i++) {
 		csiphy->supplies[i].supply = res->regulators[i];
+		csiphy->supplies[i].init_load_uA = res->regulator_loads[i];
+	}
 
 	ret = devm_regulator_bulk_get(camss->dev, csiphy->num_supplies,
 				      csiphy->supplies);
@@ -761,7 +763,25 @@ static const struct v4l2_subdev_video_ops csiphy_video_ops = {
 	.s_stream = csiphy_set_stream,
 };
 
+static int csiphy_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+	struct media_pad *source;
+
+	if (pad != MSM_CSIPHY_PAD_SRC)
+		return -EINVAL;
+
+	source = media_pad_remote_pad_first(&csiphy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!source || !is_media_entity_v4l2_subdev(source->entity))
+		return -ENOLINK;
+
+	return v4l2_subdev_call(media_entity_to_v4l2_subdev(source->entity),
+				pad, get_frame_desc, source->index, fd);
+}
+
 static const struct v4l2_subdev_pad_ops csiphy_pad_ops = {
+	.get_frame_desc = csiphy_get_frame_desc,
 	.enum_mbus_code = csiphy_enum_mbus_code,
 	.enum_frame_size = csiphy_enum_frame_size,
 	.get_fmt = csiphy_get_format,

@@ -107,6 +107,25 @@ static const struct drm_bridge_funcs drm_aux_bridge_funcs = {
 	.attach	= drm_aux_bridge_attach,
 };
 
+static struct drm_bridge *drm_aux_bridge_get_next(struct device *dev)
+{
+	struct device_node *connector __free(device_node) =
+		of_graph_get_remote_node(dev->of_node, 0, 0);
+	struct device *hpd_dev;
+
+	/*
+	 * Register the HPD endpoint before the USB-C port negotiates. The
+	 * Alt Mode driver can notify the connector through its fwnode.
+	 */
+	if (drm_aux_bridge_owns_typec_hpd(dev->of_node, connector)) {
+		hpd_dev = drm_dp_hpd_bridge_register(dev, connector);
+		if (IS_ERR(hpd_dev))
+			return ERR_CAST(hpd_dev);
+	}
+
+	return devm_drm_of_get_bridge(dev, dev->of_node, 0, 0);
+}
+
 static int drm_aux_bridge_probe(struct auxiliary_device *auxdev,
 				const struct auxiliary_device_id *id)
 {
@@ -118,7 +137,7 @@ static int drm_aux_bridge_probe(struct auxiliary_device *auxdev,
 		return PTR_ERR(data);
 
 	data->dev = &auxdev->dev;
-	data->next_bridge = devm_drm_of_get_bridge(&auxdev->dev, auxdev->dev.of_node, 0, 0);
+	data->next_bridge = drm_aux_bridge_get_next(data->dev);
 	if (IS_ERR(data->next_bridge))
 		return dev_err_probe(&auxdev->dev, PTR_ERR(data->next_bridge),
 				     "failed to acquire drm_bridge\n");

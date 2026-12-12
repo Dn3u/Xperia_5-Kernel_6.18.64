@@ -4,6 +4,8 @@
  */
 
 #include <linux/string_choices.h>
+#include <linux/slab.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_bridge.h>
@@ -34,14 +36,44 @@ msm_dp_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
 					connector_status_disconnected;
 }
 
+static struct drm_bridge_state *msm_dp_bridge_reset(struct drm_bridge *bridge)
+{
+	struct msm_dp_bridge_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+
+	__drm_atomic_helper_bridge_reset(bridge, &state->base);
+	return &state->base;
+}
+
+static struct drm_bridge_state *msm_dp_bridge_duplicate(struct drm_bridge *bridge)
+{
+	struct msm_dp_bridge_state *state;
+
+	state = kmemdup(to_msm_dp_bridge_state(drm_priv_to_bridge_state(bridge->base.state)),
+			 sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return NULL;
+
+	__drm_atomic_helper_bridge_duplicate_state(bridge, &state->base);
+	return &state->base;
+}
+
+static void msm_dp_bridge_destroy(struct drm_bridge *bridge, struct drm_bridge_state *state)
+{
+	kfree(to_msm_dp_bridge_state(state));
+}
+
 static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
 			    struct drm_bridge_state *bridge_state,
 			    struct drm_crtc_state *crtc_state,
 			    struct drm_connector_state *conn_state)
 {
-	struct msm_dp *dp;
-
-	dp = to_dp_bridge(bridge)->msm_dp_display;
+	struct msm_dp_bridge_state *dp_state = to_msm_dp_bridge_state(bridge_state);
+	struct drm_connector_state *old_conn;
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+	int ret;
 
 	drm_dbg_dp(dp->drm_dev, "link_ready = %s\n",
 		str_true_false(dp->link_ready));
@@ -57,8 +89,24 @@ static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
 	 * disabled by the hardware and thus all access to it should be forbidden.
 	 * After that this piece of code can be removed.
 	 */
-	if (bridge->ops & DRM_BRIDGE_OP_HPD)
-		return (dp->link_ready) ? 0 : -ENOTCONN;
+	if ((bridge->ops & DRM_BRIDGE_OP_HPD) && !dp->link_ready)
+		return -ENOTCONN;
+
+	memset(&dp_state->color, 0, sizeof(dp_state->color));
+	if (!msm_dp_has_static_hdr(dp) || !crtc_state || !conn_state)
+		return 0;
+
+	ret = msm_dp_check_color(dp, crtc_state, conn_state, &dp_state->color);
+	if (ret)
+		return ret;
+
+	old_conn = drm_atomic_get_old_connector_state(crtc_state->state,
+						      conn_state->connector);
+	if (old_conn &&
+	    (old_conn->colorspace != conn_state->colorspace ||
+	     old_conn->max_requested_bpc != conn_state->max_requested_bpc ||
+	     !drm_connector_atomic_hdr_metadata_equal(old_conn, conn_state)))
+		crtc_state->mode_changed = true;
 
 	return 0;
 }
@@ -100,10 +148,23 @@ static void msm_dp_bridge_debugfs_init(struct drm_bridge *bridge, struct dentry 
 	msm_dp_display_debugfs_init(dp, root, false);
 }
 
+static void msm_dp_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+					    struct drm_atomic_state *state)
+{
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+	struct drm_bridge_state *old_state = drm_atomic_get_old_bridge_state(state, bridge);
+	struct drm_bridge_state *new_state = drm_atomic_get_new_bridge_state(state, bridge);
+
+	msm_dp_set_color_flush(dp,
+		(old_state && to_msm_dp_bridge_state(old_state)->color.vsc_enabled) ||
+		(new_state && to_msm_dp_bridge_state(new_state)->color.vsc_enabled));
+}
+
 static const struct drm_bridge_funcs msm_dp_bridge_ops = {
-	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_bridge_destroy_state,
-	.atomic_reset           = drm_atomic_helper_bridge_reset,
+	.atomic_pre_enable     = msm_dp_bridge_atomic_pre_enable,
+	.atomic_duplicate_state = msm_dp_bridge_duplicate,
+	.atomic_destroy_state   = msm_dp_bridge_destroy,
+	.atomic_reset           = msm_dp_bridge_reset,
 	.atomic_enable          = msm_dp_bridge_atomic_enable,
 	.atomic_disable         = msm_dp_bridge_atomic_disable,
 	.atomic_post_disable    = msm_dp_bridge_atomic_post_disable,
@@ -367,6 +428,7 @@ struct drm_connector *msm_dp_drm_connector_init(struct msm_dp *msm_dp_display,
 					    struct drm_encoder *encoder)
 {
 	struct drm_connector *connector = NULL;
+	int ret;
 
 	connector = drm_bridge_connector_init(msm_dp_display->drm_dev, encoder);
 	if (IS_ERR(connector))
@@ -374,6 +436,19 @@ struct drm_connector *msm_dp_drm_connector_init(struct msm_dp *msm_dp_display,
 
 	if (!msm_dp_display->is_edp)
 		drm_connector_attach_dp_subconnector_property(connector);
+
+	if (msm_dp_has_static_hdr(msm_dp_display)) {
+		ret = drm_mode_create_dp_colorspace_property(connector,
+					   BIT(DRM_MODE_COLORIMETRY_BT2020_RGB));
+		if (!ret)
+			ret = drm_connector_attach_colorspace_property(connector);
+		if (!ret)
+			ret = drm_connector_attach_hdr_output_metadata_property(connector);
+		if (!ret)
+			ret = drm_connector_attach_max_bpc_property(connector, 8, 10);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	drm_connector_attach_encoder(connector, encoder);
 

@@ -38,6 +38,11 @@ static DEFINE_MUTEX(qcom_scm_lock);
 #define SCM_SMC_FIRST_REG_IDX	2
 #define SCM_SMC_LAST_REG_IDX	(SCM_SMC_FIRST_REG_IDX + SCM_SMC_N_REG_ARGS - 1)
 
+static bool x5_smc_is_mem_assign(const struct arm_smccc_args *smc)
+{
+	return (smc->args[0] & 0xffff) == SCM_SMC_FNID(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN);
+}
+
 static void __scm_smc_do_quirk(const struct arm_smccc_args *smc,
 			       struct arm_smccc_res *res)
 {
@@ -137,6 +142,9 @@ static int __scm_smc_do(struct device *dev, struct arm_smccc_args *smc,
 	do {
 		mutex_lock(&qcom_scm_lock);
 
+		if (x5_smc_is_mem_assign(smc) && !retry_count &&
+		    system_state == SYSTEM_RUNNING)
+			msleep(250);
 		ret = __scm_smc_do_quirk_handle_waitq(dev, smc, res);
 
 		mutex_unlock(&qcom_scm_lock);

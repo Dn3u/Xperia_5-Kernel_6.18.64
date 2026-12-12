@@ -480,6 +480,8 @@ struct tcpm_port {
 	/* Actual current / voltage limit of the local port */
 	u32 current_limit;
 	u32 supply_voltage;
+	u32 usb_draw_ma;
+	bool usb_draw_valid;
 
 	/* Used to export TA voltage and current */
 	struct power_supply *psy;
@@ -1149,20 +1151,77 @@ static u32 tcpm_get_current_limit(struct tcpm_port *port)
 	return limit;
 }
 
-static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+static void tcpm_publish_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
 {
-	int ret = -EOPNOTSUPP;
-
 	tcpm_log(port, "Setting voltage/current limit %u mV %u mA", mv, max_ma);
-
 	port->supply_voltage = mv;
 	port->current_limit = max_ma;
 	power_supply_changed(port->psy);
+}
 
+static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
+{
+	tcpm_publish_current_limit(port, max_ma, mv);
 	if (port->tcpc->set_current_limit)
-		ret = port->tcpc->set_current_limit(port->tcpc, max_ma, mv);
+		return port->tcpc->set_current_limit(port->tcpc, max_ma, mv);
 
+	return -EOPNOTSUPP;
+}
+
+static void tcpm_notify_sink_contract(struct tcpm_port *port)
+{
+	if (port->tcpc->set_sink_pd_contract)
+		port->tcpc->set_sink_pd_contract(port->tcpc,
+						port->attached && port->explicit_contract &&
+						port->pwr_role == TYPEC_SINK);
+}
+
+static void tcpm_set_explicit_contract(struct tcpm_port *port, bool explicit)
+{
+	port->explicit_contract = explicit;
+	tcpm_notify_sink_contract(port);
+}
+
+static bool tcpm_accepts_default_usb_draw(struct tcpm_port *port)
+{
+	enum typec_cc_status cc = port->polarity ? port->cc2 : port->cc1;
+
+	return port->tcpc->set_current_limit && port->attached &&
+	       port->vbus_present && port->pwr_role == TYPEC_SINK &&
+	       port->data_role == TYPEC_DEVICE && cc == TYPEC_CC_RP_DEF &&
+	       !port->explicit_contract && !port->pd_capable;
+}
+
+static int tcpm_apply_default_usb_draw(struct tcpm_port *port)
+{
+	int ret;
+
+	if (!port->usb_draw_valid || port->state != SNK_READY ||
+	    port->supply_voltage != 5000 ||
+	    !tcpm_accepts_default_usb_draw(port) ||
+	    port->current_limit == port->usb_draw_ma)
+		return 0;
+
+	ret = port->tcpc->set_current_limit(port->tcpc, port->usb_draw_ma, 5000);
+	if (!ret)
+		tcpm_publish_current_limit(port, port->usb_draw_ma, 5000);
 	return ret;
+}
+
+static int tcpm_set_default_usb_draw(struct tcpm_port *port, int ua)
+{
+	if (ua < 0)
+		return -EINVAL;
+
+	guard(mutex)(&port->lock);
+	if (!tcpm_accepts_default_usb_draw(port))
+		return 0;
+
+	/* Default USB current follows the device configuration and suspend state. */
+	/* Clamp to the largest single-lane SuperSpeed descriptor value. */
+	port->usb_draw_ma = min(ua / 1000, 896);
+	port->usb_draw_valid = true;
+	return tcpm_apply_default_usb_draw(port);
 }
 
 static int tcpm_set_attached_state(struct tcpm_port *port, bool attached)
@@ -1223,6 +1282,7 @@ static int tcpm_set_roles(struct tcpm_port *port, bool attached, int state,
 	}
 
 	port->pwr_role = role;
+	tcpm_notify_sink_contract(port);
 	port->data_role = data;
 	typec_set_data_role(port->typec_port, data);
 	typec_set_pwr_role(port->typec_port, role);
@@ -1240,6 +1300,7 @@ static int tcpm_set_pwr_role(struct tcpm_port *port, enum typec_role role)
 		return ret;
 
 	port->pwr_role = role;
+	tcpm_notify_sink_contract(port);
 	typec_set_pwr_role(port->typec_port, role);
 
 	return 0;
@@ -3435,7 +3496,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 				tcpm_set_current_limit(port,
 						       port->req_current_limit,
 						       port->req_supply_voltage);
-				port->explicit_contract = true;
+				tcpm_set_explicit_contract(port, true);
 				tcpm_set_auto_vbus_discharge_threshold(port,
 								       TYPEC_PWR_MODE_PD,
 								       port->pps_data.active,
@@ -3476,6 +3537,10 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_NOT_SUPP:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
+			if (port->tcpc->prepare_sink_voltage)
+				tcpm_set_current_limit(port, port->current_limit,
+						       port->supply_voltage);
+
 			/* USB PD specification, Figure 8-43 */
 			if (port->explicit_contract)
 				next_state = SNK_READY;
@@ -4241,6 +4306,13 @@ static int tcpm_pd_send_request(struct tcpm_port *port)
 	if (ret < 0)
 		return ret;
 
+	if (port->tcpc->prepare_sink_voltage &&
+	    port->req_supply_voltage != port->supply_voltage) {
+		ret = port->tcpc->prepare_sink_voltage(port->tcpc, port->req_supply_voltage);
+		if (ret)
+			return ret;
+	}
+
 	/*
 	 * Relax the threshold as voltage will be adjusted after Accept Message plus tSrcTransition.
 	 * It is safer to modify the threshold here.
@@ -4556,6 +4628,8 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	tcpm_unregister_altmodes(port);
 	tcpm_typec_disconnect(port);
 	port->attached = false;
+	port->usb_draw_valid = false;
+	tcpm_set_explicit_contract(port, false);
 	port->pd_capable = false;
 	port->pps_data.supported = false;
 	tcpm_set_partner_usb_comm_capable(port, false);
@@ -4918,7 +4992,7 @@ static void run_state_machine(struct tcpm_port *port)
 		port->message_id_prime = 0;
 		port->rx_msgid = -1;
 		port->rx_msgid_prime = -1;
-		port->explicit_contract = false;
+		tcpm_set_explicit_contract(port, false);
 		/* SNK -> SRC POWER/FAST_ROLE_SWAP finished */
 		if (port->ams == POWER_ROLE_SWAP ||
 		    port->ams == FAST_ROLE_SWAP)
@@ -5002,7 +5076,7 @@ static void run_state_machine(struct tcpm_port *port)
 	case SRC_TRANSITION_SUPPLY:
 		/* XXX: regulator_set_voltage(vbus, ...) */
 		tcpm_pd_send_control(port, PD_CTRL_PS_RDY, TCPC_TX_SOP);
-		port->explicit_contract = true;
+		tcpm_set_explicit_contract(port, true);
 		typec_set_pwr_opmode(port->typec_port, TYPEC_PWR_MODE_PD);
 		port->pwr_opmode = TYPEC_PWR_MODE_PD;
 		tcpm_set_state_cond(port, SRC_READY, 0);
@@ -5195,7 +5269,7 @@ static void run_state_machine(struct tcpm_port *port)
 		port->message_id_prime = 0;
 		port->rx_msgid = -1;
 		port->rx_msgid_prime = -1;
-		port->explicit_contract = false;
+		tcpm_set_explicit_contract(port, false);
 
 		if (port->ams == POWER_ROLE_SWAP ||
 		    port->ams == FAST_ROLE_SWAP)
@@ -5298,6 +5372,9 @@ static void run_state_machine(struct tcpm_port *port)
 		port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
 		if (ret < 0) {
+			if (port->tcpc->prepare_sink_voltage)
+				tcpm_set_current_limit(port, port->current_limit,
+						       port->supply_voltage);
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
 							       port->pps_data.active,
@@ -5340,7 +5417,8 @@ static void run_state_machine(struct tcpm_port *port)
 		 * This is not applicable to PPS though as the port can continue
 		 * to draw negotiated power without switching to standby.
 		 */
-		if (port->supply_voltage != port->req_supply_voltage && !port->pps_data.active &&
+		if (!port->tcpc->prepare_sink_voltage &&
+		    port->supply_voltage != port->req_supply_voltage && !port->pps_data.active &&
 		    port->current_limit * port->supply_voltage / 1000 > PD_P_SNK_STDBY_MW) {
 			u32 stdby_ma = PD_P_SNK_STDBY_MW * 1000 / port->supply_voltage;
 
@@ -5364,6 +5442,7 @@ static void run_state_machine(struct tcpm_port *port)
 
 		if (!port->pd_capable && port->slow_charger_loop)
 			tcpm_set_current_limit(port, tcpm_get_current_limit(port), 5000);
+		tcpm_apply_default_usb_draw(port);
 		tcpm_swap_complete(port, 0);
 		tcpm_typec_connect(port);
 		if (port->pd_capable && port->source_caps[0] & PDO_FIXED_DUAL_ROLE)
@@ -5447,6 +5526,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_ams_start(port, HARD_RESET);
 		break;
 	case HARD_RESET_START:
+		tcpm_set_explicit_contract(port, false);
 		port->sink_cap_done = false;
 		if (port->tcpc->enable_frs)
 			port->tcpc->enable_frs(port->tcpc, false);
@@ -5559,7 +5639,7 @@ static void run_state_machine(struct tcpm_port *port)
 		port->partner_source_caps = NULL;
 		tcpm_pd_send_control(port, PD_CTRL_ACCEPT, TCPC_TX_SOP);
 		port->vdm_sm_running = false;
-		port->explicit_contract = false;
+		tcpm_set_explicit_contract(port, false);
 		tcpm_ams_finish(port);
 		if (port->pwr_role == TYPEC_SOURCE) {
 			port->upcoming_state = SRC_SEND_CAPABILITIES;
@@ -5695,7 +5775,7 @@ static void run_state_machine(struct tcpm_port *port)
 		 * as this is not a disconnect.
 		 */
 		tcpm_set_vbus(port, false);
-		port->explicit_contract = false;
+		tcpm_set_explicit_contract(port, false);
 		/* allow time for Vbus discharge, must be < tSrcSwapStdby */
 		tcpm_set_state(port, PR_SWAP_SRC_SNK_SOURCE_OFF,
 			       PD_T_SRCSWAPSTDBY);
@@ -6196,7 +6276,7 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 
 	switch (port->state) {
 	case SNK_TRANSITION_SINK_VBUS:
-		port->explicit_contract = true;
+		tcpm_set_explicit_contract(port, true);
 		tcpm_set_state(port, SNK_READY, 0);
 		break;
 	case SNK_DISCOVERY:
@@ -7745,10 +7825,10 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 	struct tcpm_port *port = power_supply_get_drvdata(psy);
 	int ret;
 
-	/*
-	 * All the properties below are related to USB PD. The check needs to be
-	 * property specific when a non-pd related property is added.
-	 */
+	/* DWC3 feeds the USB configuration's VBUS draw here from workqueue context. */
+	if (psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		return tcpm_set_default_usb_draw(port, val->intval);
+
 	if (!port->pd_supported)
 		return -EOPNOTSUPP;
 

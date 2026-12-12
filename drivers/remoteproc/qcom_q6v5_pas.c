@@ -388,6 +388,16 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
+	/*
+	 * Bahamut's SLPI acknowledges the SSCTL request before it is
+	 * ready for PAS shutdown. Allow the firmware to settle before
+	 * cutting power so the next boot can signal ready.
+	 */
+	if (of_machine_is_compatible("sony,bahamut-generic") &&
+	    of_device_is_compatible(pas->dev->of_node, "qcom,sm8150-slpi-pas") &&
+	    qcom_sysmon_shutdown_acked(pas->sysmon))
+		msleep(500);
+
 	ret = qcom_scm_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
 		ret = qcom_pas_shutdown_poll_decrypt(pas);
@@ -715,7 +725,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	rproc->auto_boot = desc->auto_boot;
+	rproc->auto_boot = desc->auto_boot &&
+		!of_device_is_compatible(pdev->dev.of_node, "qcom,sm8150-slpi-pas") &&
+		!of_device_is_compatible(pdev->dev.of_node, "qcom,sm8150-cdsp-pas");
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;

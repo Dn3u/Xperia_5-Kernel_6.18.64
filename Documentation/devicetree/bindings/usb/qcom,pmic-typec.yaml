@@ -34,6 +34,10 @@ properties:
     $ref: /schemas/connector/usb-connector.yaml#
     unevaluatedProperties: false
 
+  qcom,smb5-charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SMB5 input path coordinated with fixed USB PD voltage transitions
+
   reg:
     description: Type-C port and pdphy SPMI register base offsets
     minItems: 1

@@ -3,7 +3,12 @@
 #ifndef __Q6AFE_H__
 #define __Q6AFE_H__
 
-#define AFE_PORT_MAX		137
+#include <linux/types.h>
+
+/* Internal endpoints for the host PCM transport, not DT DAI IDs. */
+#define Q6AFE_RT_PROXY_RX	139
+#define Q6AFE_RT_PROXY_TX	140
+#define AFE_PORT_MAX		141
 
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
@@ -244,9 +249,28 @@ struct q6afe_port_config {
 };
 
 struct q6afe_port;
+struct snd_soc_card;
+
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_AFE_DAI)
+bool q6afe_rt_proxy_pcm_running(struct snd_soc_card *card);
+#else
+static inline bool q6afe_rt_proxy_pcm_running(struct snd_soc_card *card)
+{
+	return false;
+}
+#endif
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);
+int q6afe_rt_proxy_configure(struct q6afe_port *port, unsigned int rate,
+			    unsigned int channels, unsigned int period_bytes);
+int q6afe_rt_proxy_register(struct q6afe_port *port);
+int q6afe_rt_proxy_unregister(struct q6afe_port *port);
+int q6afe_rt_proxy_map(struct q6afe_port *port, dma_addr_t address,
+		       u32 bytes, u32 *handle);
+int q6afe_rt_proxy_unmap(struct q6afe_port *port, u32 handle);
+int q6afe_rt_proxy_transfer(struct q6afe_port *port, dma_addr_t address,
+			   u32 handle);
 int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);

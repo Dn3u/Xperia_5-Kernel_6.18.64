@@ -39,7 +39,8 @@ struct qcomtee {
 	u32 qtee_version;
 };
 
-void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic);
+void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic,
+			      const void *callback_response);
 struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
 					 u32 idx);
 

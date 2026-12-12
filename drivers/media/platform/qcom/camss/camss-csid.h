@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/workqueue.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -68,8 +69,8 @@ struct csid_phy_config {
 	u8 csiphy_id;
 	u8 lane_cnt;
 	u32 lane_assign;
+	bool cphy;
 	u32 en_vc;
-	u8 need_vc_update;
 };
 
 struct csid_device;
@@ -160,6 +161,7 @@ struct csid_device {
 	struct regulator_bulk_data *supplies;
 	int num_supplies;
 	struct completion reset_complete;
+	u32 phase_active_rdi;
 	struct csid_testgen_config testgen;
 	struct csid_phy_config phy;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
@@ -225,6 +227,10 @@ extern const struct csid_hw_ops csid_ops_gen3;
  * Return whether CSID is CSID lite
  */
 bool csid_is_lite(struct csid_device *csid);
+unsigned int csid_main_aux_height(struct csid_device *csid);
+bool csid_aux_raw10_output(struct csid_device *csid, unsigned int port);
+void csid_aux_branch(struct csid_device *csid, unsigned int rdi, bool enable,
+		      bool running);
 
 /*
  * csid_hw_version - CSID hardware version query

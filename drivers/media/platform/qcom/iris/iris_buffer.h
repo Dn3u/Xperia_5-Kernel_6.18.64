@@ -76,6 +76,7 @@ enum iris_buffer_attributes {
  * @data_size: data size in bytes
  * @device_addr: device address of the buffer
  * @kvaddr: kernel virtual address of the buffer
+ * @nonpixel_arp: buffer mapped through the Bahamut non-pixel context
  * @dma_attrs: dma attributes
  * @flags: buffer flags. It is represented as bit masks.
  * @timestamp: timestamp of the buffer in nano seconds (ns)
@@ -93,10 +94,13 @@ struct iris_buffer {
 	size_t				data_size;
 	dma_addr_t			device_addr;
 	void				*kvaddr;
+	bool				nonpixel_arp;
 	unsigned long			dma_attrs;
 	u32				flags; /* V4L2_BUF_FLAG_* */
 	u64				timestamp;
 	enum iris_buffer_attributes	attr;
+	/* Visible rectangle of the frame in this CAPTURE buffer. */
+	struct v4l2_rect		crop;
 };
 
 struct iris_buffers {
@@ -105,6 +109,7 @@ struct iris_buffers {
 	u32			size;
 };
 
+u32 iris_yuv_buffer_size_nv12(u32 width, u32 height);
 int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_type);
 void iris_get_internal_buffers(struct iris_inst *inst, u32 plane);
 int iris_create_internal_buffers(struct iris_inst *inst, u32 plane);

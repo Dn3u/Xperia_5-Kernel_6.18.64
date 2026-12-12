@@ -407,8 +407,6 @@ static void ssctl_send_event(struct qcom_sysmon *sysmon,
 		dev_err(sysmon->dev, "timeout waiting for subsystem event response\n");
 	else if (resp.resp.result)
 		dev_err(sysmon->dev, "subsystem event rejected\n");
-	else
-		dev_dbg(sysmon->dev, "subsystem event accepted\n");
 }
 
 /**
@@ -504,6 +502,8 @@ static int sysmon_start(struct rproc_subdev *subdev)
 	};
 
 	reinit_completion(&sysmon->ssctl_comp);
+	if (!strcmp(sysmon->name, "modem") && !READ_ONCE(sysmon->ssctl_version))
+		wait_for_completion_timeout(&sysmon->ssctl_comp, msecs_to_jiffies(750));
 	mutex_lock(&sysmon->state_lock);
 	sysmon->state = SSCTL_SSR_EVENT_AFTER_POWERUP;
 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)&event);

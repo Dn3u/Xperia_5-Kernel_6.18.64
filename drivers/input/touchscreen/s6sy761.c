@@ -6,14 +6,19 @@
 
 #include <linux/unaligned.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/irq.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+
+#include <drm/drm_panel.h>
 
 /* commands */
 #define S6SY761_SENSE_ON		0x10
@@ -101,8 +106,12 @@ enum s6sy761_regulators {
 struct s6sy761_data {
 	struct i2c_client *client;
 	struct regulator_bulk_data regulators[2];
+	struct gpio_desc *reset_gpio;
 	struct input_dev *input;
 	struct touchscreen_properties prop;
+	struct drm_panel_follower panel_follower;
+	bool panel_off;
+	bool powered;
 
 	u8 data[S6SY761_EVENT_SIZE * S6SY761_EVENT_COUNT];
 
@@ -259,6 +268,9 @@ static int s6sy761_input_open(struct input_dev *dev)
 {
 	struct s6sy761_data *sdata = input_get_drvdata(dev);
 
+	if (sdata->panel_off || !sdata->powered)
+		return 0;
+
 	return i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
 }
 
@@ -267,10 +279,71 @@ static void s6sy761_input_close(struct input_dev *dev)
 	struct s6sy761_data *sdata = input_get_drvdata(dev);
 	int ret;
 
+	if (sdata->panel_off || !sdata->powered)
+		return;
+
 	ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
 	if (ret)
 		dev_err(&sdata->client->dev, "failed to turn off sensing\n");
 }
+
+static int s6sy761_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct s6sy761_data *sdata = container_of(follower, struct s6sy761_data,
+						panel_follower);
+	struct input_dev *input = sdata->input;
+	int ret = 0;
+
+	guard(mutex)(&input->mutex);
+	if (sdata->panel_off)
+		return 0;
+
+	disable_irq(sdata->client->irq);
+	sdata->panel_off = true;
+
+	if (sdata->powered)
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_OFF);
+
+	/* A finger still down when the panel turns off has no release event. */
+	for (int slot = 0; slot < input->mt->num_slots; slot++) {
+		input_mt_slot(input, slot);
+		input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
+	}
+	input_sync(input);
+
+	return ret;
+}
+
+static int s6sy761_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct s6sy761_data *sdata = container_of(follower, struct s6sy761_data,
+						panel_follower);
+	int ret;
+
+	guard(mutex)(&sdata->input->mutex);
+	if (!sdata->panel_off)
+		return 0;
+
+	if (sdata->powered && input_device_enabled(sdata->input)) {
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_CLEAR_EVENT_STACK);
+		if (ret)
+			return ret;
+
+		ret = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+		if (ret)
+			return ret;
+	}
+
+	sdata->panel_off = false;
+	enable_irq(sdata->client->irq);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs s6sy761_panel_follower_funcs = {
+	.panel_enabled = s6sy761_panel_enabled,
+	.panel_disabling = s6sy761_panel_disabling,
+};
 
 static ssize_t s6sy761_sysfs_devid(struct device *dev,
 				struct device_attribute *attr, char *buf)
@@ -288,51 +361,88 @@ static struct attribute *s6sy761_sysfs_attrs[] = {
 };
 ATTRIBUTE_GROUPS(s6sy761_sysfs);
 
+static void s6sy761_power_off(void *data)
+{
+	struct s6sy761_data *sdata = data;
+
+	if (!sdata->powered)
+		return;
+
+	if (sdata->reset_gpio)
+		gpiod_set_value_cansleep(sdata->reset_gpio, 1);
+
+	regulator_disable(sdata->regulators[S6SY761_REGULATOR_AVDD].consumer);
+	if (sdata->reset_gpio)
+		fsleep(4000);
+	regulator_disable(sdata->regulators[S6SY761_REGULATOR_VDD].consumer);
+	sdata->powered = false;
+}
+
 static int s6sy761_power_on(struct s6sy761_data *sdata)
 {
+	struct regulator *vdd = sdata->regulators[S6SY761_REGULATOR_VDD].consumer;
+	struct regulator *avdd = sdata->regulators[S6SY761_REGULATOR_AVDD].consumer;
 	u8 buffer[S6SY761_EVENT_SIZE];
-	u8 event;
-	int ret;
+	int ret, length;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
-				    sdata->regulators);
+	ret = regulator_enable(vdd);
 	if (ret)
-		return ret;
+		return dev_err_probe(&sdata->client->dev, ret, "failed to enable vdd\n");
+
+	ret = regulator_enable(avdd);
+	if (ret) {
+		regulator_disable(vdd);
+		return dev_err_probe(&sdata->client->dev, ret, "failed to enable avdd\n");
+	}
+
+	sdata->powered = true;
+	if (sdata->reset_gpio) {
+		fsleep(10000);
+		ret = gpiod_set_value_cansleep(sdata->reset_gpio, 0);
+		if (ret)
+			goto err_power_off;
+	}
 
 	msleep(140);
 
-	/* double check whether the touch is functional */
-	ret = i2c_smbus_read_i2c_block_data(sdata->client,
-					    S6SY761_READ_ONE_EVENT,
-					    S6SY761_EVENT_SIZE,
-					    buffer);
-	if (ret < 0)
-		return ret;
-
-	event = (buffer[0] >> 2) & 0xf;
-
-	if ((event != S6SY761_EVENT_INFO &&
-	     event != S6SY761_EVENT_VENDOR_INFO) ||
-	    buffer[1] != S6SY761_INFO_BOOT_COMPLETE) {
-		return -ENODEV;
+	/* Wait for the controller's boot-complete event. */
+	ret = read_poll_timeout(i2c_smbus_read_i2c_block_data, length,
+				length == S6SY761_EVENT_SIZE &&
+				(buffer[0] & S6SY761_MASK_EID) == S6SY761_EVENT_ID_STATUS &&
+				(((buffer[0] >> 2) & 0xf) == S6SY761_EVENT_INFO ||
+				 ((buffer[0] >> 2) & 0xf) == S6SY761_EVENT_VENDOR_INFO) &&
+				buffer[1] == S6SY761_INFO_BOOT_COMPLETE,
+				20000, 500000, false, sdata->client,
+				S6SY761_READ_ONE_EVENT, S6SY761_EVENT_SIZE, buffer);
+	if (ret) {
+		if (length < 0)
+			ret = length;
+		dev_err_probe(&sdata->client->dev, ret, "no boot-complete event\n");
+		goto err_power_off;
 	}
 
 	ret = i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS);
 	if (ret < 0)
-		return ret;
+		goto err_power_off;
 
 	/* for some reasons the device might be stuck in the bootloader */
-	if (ret != S6SY761_BS_APPLICATION)
-		return -ENODEV;
+	if (ret != S6SY761_BS_APPLICATION) {
+		ret = -ENODEV;
+		goto err_power_off;
+	}
 
 	/* enable touch functionality */
 	ret = i2c_smbus_write_word_data(sdata->client,
 					S6SY761_TOUCH_FUNCTION,
 					S6SY761_MASK_TOUCH);
 	if (ret)
-		return ret;
+		goto err_power_off;
 
 	return 0;
+
+err_power_off:
+	s6sy761_power_off(sdata);
+	return ret;
 }
 
 static int s6sy761_hw_init(struct s6sy761_data *sdata,
@@ -377,18 +487,10 @@ static int s6sy761_hw_init(struct s6sy761_data *sdata,
 	return 0;
 }
 
-static void s6sy761_power_off(void *data)
-{
-	struct s6sy761_data *sdata = data;
-
-	disable_irq(sdata->client->irq);
-	regulator_bulk_disable(ARRAY_SIZE(sdata->regulators),
-						sdata->regulators);
-}
-
 static int s6sy761_probe(struct i2c_client *client)
 {
 	struct s6sy761_data *sdata;
+	unsigned long irqflags = IRQF_TRIGGER_LOW | IRQF_ONESHOT;
 	unsigned int max_x, max_y;
 	int err;
 
@@ -403,6 +505,29 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, sdata);
 	sdata->client = client;
+
+	/*
+	 * Defer before requesting the reset GPIO, powering the controller
+	 * or publishing the input device while the panel is still probing.
+	 */
+	sdata->panel_off = drm_is_panel_follower(&client->dev);
+	if (sdata->panel_off) {
+		struct device_node *panel_node;
+		struct drm_panel *panel;
+
+		panel_node = of_parse_phandle(client->dev.of_node, "panel", 0);
+		panel = of_drm_find_panel(panel_node);
+		of_node_put(panel_node);
+		if (IS_ERR(panel))
+			return dev_err_probe(&client->dev, PTR_ERR(panel),
+					     "waiting for the associated panel\n");
+	}
+
+	sdata->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset",
+						   GPIOD_OUT_HIGH);
+	if (IS_ERR(sdata->reset_gpio))
+		return dev_err_probe(&client->dev, PTR_ERR(sdata->reset_gpio),
+				     "failed to get reset GPIO\n");
 
 	sdata->regulators[S6SY761_REGULATOR_VDD].supply = "vdd";
 	sdata->regulators[S6SY761_REGULATOR_AVDD].supply = "avdd";
@@ -439,8 +564,8 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	touchscreen_parse_properties(sdata->input, true, &sdata->prop);
 
-	if (!input_abs_get_max(sdata->input, ABS_X) ||
-	    !input_abs_get_max(sdata->input, ABS_Y)) {
+	if (!input_abs_get_max(sdata->input, ABS_MT_POSITION_X) ||
+	    !input_abs_get_max(sdata->input, ABS_MT_POSITION_Y)) {
 		dev_warn(&client->dev, "the axis have not been set\n");
 	}
 
@@ -448,6 +573,13 @@ static int s6sy761_probe(struct i2c_client *client)
 				  INPUT_MT_DIRECT);
 	if (err)
 		return err;
+
+	if (sdata->panel_off) {
+		irqflags |= IRQF_NO_AUTOEN;
+		err = i2c_smbus_write_byte(client, S6SY761_SENSE_OFF);
+		if (err)
+			return err;
+	}
 
 	input_set_drvdata(sdata->input, sdata);
 
@@ -457,10 +589,17 @@ static int s6sy761_probe(struct i2c_client *client)
 
 	err = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 					s6sy761_irq_handler,
-					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+					irqflags,
 					"s6sy761_irq", sdata);
 	if (err)
 		return err;
+
+	if (sdata->panel_off) {
+		sdata->panel_follower.funcs = &s6sy761_panel_follower_funcs;
+		err = devm_drm_panel_add_follower(&client->dev, &sdata->panel_follower);
+		if (err)
+			return dev_err_probe(&client->dev, err, "failed to follow panel\n");
+	}
 
 	pm_runtime_enable(&client->dev);
 
@@ -492,6 +631,8 @@ static int s6sy761_suspend(struct device *dev)
 {
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 
+	guard(mutex)(&sdata->input->mutex);
+	disable_irq(sdata->client->irq);
 	s6sy761_power_off(sdata);
 
 	return 0;
@@ -502,18 +643,15 @@ static int s6sy761_resume(struct device *dev)
 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
 	int err;
 
+	guard(mutex)(&sdata->input->mutex);
 	err = s6sy761_power_on(sdata);
 	if (err)
 		return err;
 
+	if (!sdata->panel_off && input_device_enabled(sdata->input))
+		err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
+
 	enable_irq(sdata->client->irq);
-
-	guard(mutex)(&sdata->input->mutex);
-
-	if (!input_device_enabled(sdata->input))
-		return 0;
-
-	err = i2c_smbus_write_byte(sdata->client, S6SY761_SENSE_ON);
 
 	return err;
 }

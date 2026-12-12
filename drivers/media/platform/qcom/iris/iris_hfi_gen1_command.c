@@ -3,10 +3,16 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include "iris_ctrls.h"
 #include "iris_hfi_gen1.h"
 #include "iris_hfi_gen1_defines.h"
 #include "iris_instance.h"
+#include "iris_utils.h"
 #include "iris_vpu_buffer.h"
+
+#include <linux/gcd.h>
+#include <media/v4l2-mem2mem.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 static u32 iris_hfi_gen1_buf_type_from_driver(enum iris_buffer_type buffer_type)
 {
@@ -53,7 +59,7 @@ static int iris_hfi_gen1_sys_image_version(struct iris_core *core)
 	return iris_hfi_queue_cmd_write_locked(core, &packet, packet.hdr.size);
 }
 
-static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
+static int iris_hfi_gen1_sys_power_control(struct iris_core *core, bool enable)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	struct hfi_enable *hfi;
@@ -71,12 +77,125 @@ static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
 	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_PROPERTY;
 	pkt->num_properties = 1;
 	pkt->data[0] = HFI_PROPERTY_SYS_CODEC_POWER_PLANE_CTRL;
-	hfi->enable = true;
+	hfi->enable = enable;
 
 	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
 	kfree(pkt);
 
 	return ret;
+}
+
+static int iris_hfi_gen1_sys_debug_config(struct iris_core *core)
+{
+	struct hfi_sys_set_property_pkt *pkt;
+	struct hfi_debug_config *config;
+	u32 packet_size;
+	int ret;
+
+	packet_size = struct_size(pkt, data, 1) + sizeof(*config);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	config = (struct hfi_debug_config *)&pkt->data[1];
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_PROPERTY;
+	pkt->num_properties = 1;
+	pkt->data[0] = HFI_PROPERTY_SYS_DEBUG_CONFIG;
+	config->debug_config = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
+	config->debug_mode = HFI_DEBUG_MODE_QUEUE;
+
+	dev_dbg(core->dev,
+		 "Iris1 v57: enabling firmware error/fatal debug queue\n");
+	ret = iris_hfi_queue_cmd_write(core, pkt, packet_size);
+	kfree(pkt);
+
+	return ret;
+}
+
+static int iris_hfi_gen1_syscache_config(struct iris_core *core)
+{
+	static const u32 usecase_ids[] = { LLCC_VIDSC0, LLCC_VIDSC1 };
+	struct hfi_sys_set_resource_pkt *pkt;
+	u32 packet_size, i;
+	int ret;
+
+	if (core->syscache_set)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		core->llcc_slices[i] = llcc_slice_getd(usecase_ids[i]);
+		if (IS_ERR(core->llcc_slices[i])) {
+			ret = PTR_ERR(core->llcc_slices[i]);
+			core->llcc_slices[i] = NULL;
+			dev_err(core->dev,
+				"Iris1 LLCC: failed to get VIDSC%u slice: %d\n",
+				i, ret);
+			goto error_put;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		ret = llcc_slice_activate(core->llcc_slices[i]);
+		if (ret) {
+			dev_err(core->dev,
+				"Iris1 LLCC: failed to activate VIDSC%u: %d\n",
+				i, ret);
+			goto error_deactivate;
+		}
+	}
+	core->llcc_active = true;
+
+	/*
+	 * data[0] is num_entries, followed by two { size, slice_id } pairs.
+	 * Sizes are expressed in KiB, matching the downstream Venus ABI.
+	 */
+	packet_size = struct_size(pkt, data, 5);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt) {
+		ret = -ENOMEM;
+		goto error_deactivate;
+	}
+
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
+	pkt->resource_handle = 1;
+	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
+	pkt->data[0] = ARRAY_SIZE(usecase_ids);
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		pkt->data[1 + (i * 2)] =
+			llcc_get_slice_size(core->llcc_slices[i]);
+		pkt->data[2 + (i * 2)] =
+			llcc_get_slice_id(core->llcc_slices[i]);
+	}
+
+	dev_dbg(core->dev,
+		 "Iris1 v57: setting LLCC resources: id=%u size=%u KiB, id=%u size=%u KiB\n",
+		 pkt->data[2], pkt->data[1], pkt->data[4], pkt->data[3]);
+	ret = iris_hfi_queue_cmd_write(core, pkt, packet_size);
+	kfree(pkt);
+	if (ret)
+		goto error_deactivate;
+
+	core->syscache_set = true;
+	return 0;
+
+error_deactivate:
+	while (i--)
+		llcc_slice_deactivate(core->llcc_slices[i]);
+	core->llcc_active = false;
+error_put:
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		llcc_slice_putd(core->llcc_slices[i]);
+		core->llcc_slices[i] = NULL;
+	}
+
+	return ret;
+}
+
+static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
+{
+	return iris_hfi_gen1_sys_power_control(core, true);
 }
 
 static int iris_hfi_gen1_sys_pc_prep(struct iris_core *core)
@@ -98,12 +217,38 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 	if (inst->state != IRIS_INST_DEINIT)
 		return -EALREADY;
 
+	/*
+	 * SYS_INIT has already completed by the time session_open() runs.
+	 * Explicitly keep firmware power-plane collapse disabled while SM8150
+	 * is using the software-controlled GDSC fallback.  Enabling collapse
+	 * here lets firmware power down the codec before the host has safely
+	 * transferred the GDSC and clocks to hardware control.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		dev_dbg(inst->core->dev,
+			 "Iris1 v57: preparing SM8150 system resources before SESSION_INIT\n");
+		ret = iris_hfi_gen1_sys_debug_config(inst->core);
+		if (ret)
+			return ret;
+		ret = iris_hfi_gen1_syscache_config(inst->core);
+		if (ret)
+			return ret;
+		dev_dbg(inst->core->dev,
+			 "Iris1 v57: disabling codec power-plane collapse before SESSION_INIT\n");
+		ret = iris_hfi_gen1_sys_power_control(inst->core, false);
+		if (ret)
+			return ret;
+	}
+
 	switch (inst->codec) {
 	case V4L2_PIX_FMT_H264:
 		codec = HFI_VIDEO_CODEC_H264;
 		break;
 	case V4L2_PIX_FMT_HEVC:
 		codec = HFI_VIDEO_CODEC_HEVC;
+		break;
+	case V4L2_PIX_FMT_VP8:
+		codec = HFI_VIDEO_CODEC_VP8;
 		break;
 	case V4L2_PIX_FMT_VP9:
 		codec = HFI_VIDEO_CODEC_VP9;
@@ -148,17 +293,31 @@ static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
 }
 
+static int iris_hfi_gen1_decide_core(struct iris_inst *inst, u32 plane);
+
 static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 {
 	struct iris_core *core = inst->core;
 	struct hfi_session_pkt packet;
 	int ret;
 
+	dev_dbg(core->dev,
+		 "Iris1 v107: session_start plane=%s state=%u substate=%#x load_resources=%u\n",
+		 V4L2_TYPE_IS_OUTPUT(plane) ? "OUTPUT" : "CAPTURE",
+		 inst->state, inst->sub_state,
+		 !!(inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES));
+
 	if (!V4L2_TYPE_IS_OUTPUT(plane))
 		return 0;
 
 	if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES)
 		return 0;
+
+	if (inst->domain == ENCODER && core->iris_platform_data->legacy_vpu5) {
+		ret = iris_hfi_gen1_decide_core(inst, plane);
+		if (ret)
+			return ret;
+	}
 
 	reinit_completion(&inst->completion);
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SESSION_LOAD_RESOURCES);
@@ -193,6 +352,11 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 	u32 flush_type = 0;
 	int ret = 0;
 
+	dev_dbg(core->dev,
+		 "Iris1 v107: session_stop plane=%s state=%u substate=%#x streamoff=%u\n",
+		 V4L2_TYPE_IS_OUTPUT(plane) ? "OUTPUT" : "CAPTURE",
+		 inst->state, inst->sub_state, inst->streamoff_pending);
+
 	if (inst->domain == DECODER) {
 		if (inst->state == IRIS_INST_STREAMING) {
 			if (V4L2_TYPE_IS_OUTPUT(plane))
@@ -207,11 +371,21 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			flush_pkt.shdr.session_id = inst->session_id;
 			flush_pkt.flush_type = flush_type;
 
+			dev_dbg(core->dev,
+				 "Iris1 v107: sending SESSION_FLUSH plane=%s type=%#x pending=%u\n",
+				 V4L2_TYPE_IS_OUTPUT(plane) ? "OUTPUT" : "CAPTURE",
+				 flush_type, inst->flush_responses_pending);
+
 			ret = iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size);
 			if (!ret) {
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
 			}
+
+			dev_dbg(core->dev,
+				 "Iris1 v107: SESSION_FLUSH done plane=%s type=%#x ret=%d pending=%u\n",
+				 V4L2_TYPE_IS_OUTPUT(plane) ? "OUTPUT" : "CAPTURE",
+				 flush_type, ret, inst->flush_responses_pending);
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
@@ -273,8 +447,8 @@ static int iris_hfi_gen1_session_continue(struct iris_inst *inst, u32 plane)
 
 static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
-	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt;
-	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt;
+	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt = { 0 };
+	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt = { 0 };
 
 	if (inst->domain == DECODER) {
 		com_ip_pkt.shdr.hdr.size = sizeof(struct hfi_session_empty_buffer_compressed_pkt);
@@ -282,6 +456,7 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		com_ip_pkt.shdr.session_id = inst->session_id;
 		com_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
 		com_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
+		/* V4L2 buffer flag bits are not legacy HFI input flag bits. */
 		com_ip_pkt.flags = 0;
 		com_ip_pkt.mark_target = 0;
 		com_ip_pkt.mark_data = 0;
@@ -290,17 +465,30 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		com_ip_pkt.filled_len = buf->data_size;
 		com_ip_pkt.input_tag = buf->index;
 		com_ip_pkt.packet_buffer = buf->device_addr;
+
+		dev_dbg(inst->core->dev,
+			 "Iris1 v57 ETB: index=%u dma=%pad alloc=%zu filled=%zu offset=%u v4l2_flags=%#x hfi_flags=%#x timestamp=%llu\n",
+			 buf->index, &buf->device_addr, buf->buffer_size, buf->data_size,
+			 buf->data_offset, buf->flags, com_ip_pkt.flags, buf->timestamp);
+
 		return iris_hfi_queue_cmd_write(inst->core, &com_ip_pkt,
 						com_ip_pkt.shdr.hdr.size);
 	} else {
+		u64 timestamp = buf->timestamp;
+
+		/* Gen1 Venus encoder timestamps are in microseconds. */
+		if (inst->core->iris_platform_data->legacy_vpu5)
+			timestamp = div_u64(timestamp, NSEC_PER_USEC);
+
 		uncom_ip_pkt.shdr.hdr.size =
 			sizeof(struct hfi_session_empty_buffer_uncompressed_pkt);
 		uncom_ip_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_EMPTY_BUFFER;
 		uncom_ip_pkt.shdr.session_id = inst->session_id;
-		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
-		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
+		uncom_ip_pkt.time_stamp_hi = upper_32_bits(timestamp);
+		uncom_ip_pkt.time_stamp_lo = lower_32_bits(timestamp);
 		uncom_ip_pkt.view_id = 0;
-		uncom_ip_pkt.flags = buf->flags;
+		/* V4L2 buffer flags have different meanings in HFI. */
+		uncom_ip_pkt.flags = inst->core->iris_platform_data->legacy_vpu5 ? 0 : buf->flags;
 		uncom_ip_pkt.mark_target = 0;
 		uncom_ip_pkt.mark_data = 0;
 		uncom_ip_pkt.offset = buf->data_offset;
@@ -315,7 +503,7 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 
 static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
-	struct hfi_session_fill_buffer_pkt op_pkt;
+	struct hfi_session_fill_buffer_pkt op_pkt = { 0 };
 
 	op_pkt.shdr.hdr.size = sizeof(struct hfi_session_fill_buffer_pkt);
 	op_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FILL_BUFFER;
@@ -332,6 +520,20 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 		op_pkt.stream_id = 1;
 	else
 		op_pkt.stream_id = 0;
+
+	/*
+	 * Downstream msm_vidc points legacy split-mode output FTBs at the byte
+	 * immediately following the image even when the firmware reports a zero
+	 * extradata size.  Iris1 validates that pointer independently of the size.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->codec == V4L2_PIX_FMT_VP9)
+		op_pkt.extradata_buffer = buf->device_addr + buf->buffer_size;
+
+	dev_dbg(inst->core->dev,
+		 "Iris1 v57 FTB: index=%u dma=%pad alloc=%zu filled=%zu offset=%u\n",
+		 buf->index, &buf->device_addr, buf->buffer_size, buf->data_size,
+		 buf->data_offset);
 
 	return iris_hfi_queue_cmd_write(inst->core, &op_pkt, op_pkt.shdr.hdr.size);
 }
@@ -364,6 +566,10 @@ static int iris_hfi_gen1_queue_internal_buffer(struct iris_inst *inst, struct ir
 	}
 
 	int_pkt->buffer_type = buffer_type;
+	dev_dbg(inst->core->dev,
+		 "Iris1 v57 internal: driver_type=%u hfi_type=%#x dma=%pad size=%zu end=%pad\n",
+		 buf->type, buffer_type, &buf->device_addr, buf->buffer_size,
+		 &(dma_addr_t){ buf->device_addr + buf->buffer_size });
 	ret = iris_hfi_queue_cmd_write(inst->core, int_pkt, int_pkt->shdr.hdr.size);
 
 exit:
@@ -441,8 +647,6 @@ static int iris_hfi_gen1_session_unset_buffers(struct iris_inst *inst, struct ir
 		goto exit;
 
 	ret = iris_wait_for_session_response(inst, false);
-	if (!ret)
-		ret = iris_destroy_internal_buffer(inst, buf);
 
 exit:
 	kfree(pkt);
@@ -519,15 +723,19 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 	}
 	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
 		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
+		u32 stride_multiple;
+
+		stride_multiple = inst->fmt_dst->fmt.pix_mp.pixelformat ==
+			V4L2_PIX_FMT_P010 ? 256 : 128;
 
 		info->buffer_type = HFI_BUFFER_OUTPUT2;
 		info->num_planes = 2;
-		info->plane_format[0].stride_multiples = 128;
+		info->plane_format[0].stride_multiples = stride_multiple;
 		info->plane_format[0].max_stride = 8192;
 		info->plane_format[0].min_plane_buffer_height_multiple = 32;
 		info->plane_format[0].buffer_alignment = 256;
 		if (info->num_planes > 1) {
-			info->plane_format[1].stride_multiples = 128;
+			info->plane_format[1].stride_multiples = stride_multiple;
 			info->plane_format[1].max_stride = 8192;
 			info->plane_format[1].min_plane_buffer_height_multiple = 16;
 			info->plane_format[1].buffer_alignment = 256;
@@ -553,6 +761,17 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		multi->buffer_type = in->buffer_type;
 		multi->enable = in->enable;
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*multi);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER: {
+		u32 *order = pdata;
+
+		if (*order != HFI_OUTPUT_ORDER_DECODE &&
+		    *order != HFI_OUTPUT_ORDER_DISPLAY)
+			return -EINVAL;
+
+		packet->data[1] = *order;
+		packet->shdr.hdr.size += sizeof(u32) * 2;
 		break;
 	}
 	case HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL: {
@@ -586,7 +805,7 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		pl->profile = in->profile;
 		if (pl->profile <= 0)
 			/* Profile not supported, falling back to high */
-			pl->profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
+			pl->profile = BIT(2);
 
 		if (!pl->level)
 			/* Level not supported, falling back to 1 */
@@ -595,6 +814,9 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*pl);
 		break;
 	}
+	case HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME:
+		packet->shdr.hdr.size += sizeof(u32);
+		break;
 	case HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER: {
 		struct hfi_enable *en = prop_data;
 		u32 *in = pdata;
@@ -608,8 +830,26 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		u32 *in = pdata;
 
 		brate->bitrate = *in;
-		brate->layer_id = 0;
+		/* The legacy firmware applies a session bitrate to all layers. */
+		brate->layer_id = inst->core->iris_platform_data->legacy_vpu5 ? 0xff : 0;
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*brate);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD: {
+		struct hfi_intra_period *in = pdata, *period = prop_data;
+
+		period->pframes = in->pframes;
+		period->bframes = in->bframes;
+		packet->shdr.hdr.size += sizeof(u32) + sizeof(*period);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_VBV_HRD_BUF_SIZE:
+	case HFI_PROPERTY_PARAM_VENC_BITRATE_SAVINGS:
+	case HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE: {
+		u32 *value = pdata;
+
+		packet->data[1] = *value;
+		packet->shdr.hdr.size += sizeof(u32) * 2;
 		break;
 	}
 	case HFI_PROPERTY_PARAM_VENC_RATE_CONTROL: {
@@ -636,9 +876,17 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		u32 *in = pdata;
 
 		entropy->entropy_mode = *in;
-		if (entropy->entropy_mode == HFI_H264_ENTROPY_CABAC)
+		if (entropy->entropy_mode == HFI_H264_ENTROPY_CABAC ||
+		    inst->core->iris_platform_data->legacy_vpu5)
 			entropy->cabac_model = HFI_H264_CABAC_MODEL_0;
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*entropy);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP: {
+		struct hfi_quantization_v2 *qp = prop_data;
+
+		*qp = *(struct hfi_quantization_v2 *)pdata;
+		packet->shdr.hdr.size += sizeof(u32) + sizeof(*qp);
 		break;
 	}
 	case HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2: {
@@ -664,6 +912,14 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		range->min_qp.enable = 7;
 		range->max_qp.enable = 7;
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*range);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_VENC_H264_VUI_TIMING_INFO: {
+		struct hfi_h264_vui_timing_info *vui = prop_data;
+		const struct hfi_h264_vui_timing_info *in = pdata;
+
+		*vui = *in;
+		packet->shdr.hdr.size += sizeof(u32) + sizeof(*vui);
 		break;
 	}
 	case HFI_PROPERTY_CONFIG_FRAME_RATE: {
@@ -701,6 +957,12 @@ static int hfi_gen1_set_property(struct iris_inst *inst, u32 packet_type,
 	u32 packet_size;
 	int ret;
 
+	/* These scalar inputs expand to two-word HFI payloads. */
+	if (packet_type == HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE)
+		payload_size = sizeof(struct hfi_bitrate);
+	else if (packet_type == HFI_PROPERTY_PARAM_VENC_H264_ENTROPY_CONTROL)
+		payload_size = sizeof(struct hfi_h264_entropy_control);
+
 	packet_size = sizeof(*pkt) + sizeof(u32) + payload_size;
 	pkt = kzalloc(packet_size, GFP_KERNEL);
 	if (!pkt)
@@ -735,10 +997,12 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 	struct hfi_framesize fs;
 	int ret;
 
-	if (!iris_drc_pending(inst) && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
+	if (!iris_drc_pending(inst)) {
 		fs.buffer_type = HFI_BUFFER_INPUT;
 		fs.width = inst->fmt_src->fmt.pix_mp.width;
 		fs.height = inst->fmt_src->fmt.pix_mp.height;
+		if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5)
+			fs.height = inst->crop.height;
 
 		ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
 		if (ret)
@@ -758,11 +1022,74 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 static int iris_hfi_gen1_decide_core(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE;
+	struct iris_core *core = inst->core;
 	struct hfi_videocores_usage_type cu;
+	struct iris_inst *instance;
+	u64 core1_load = 0;
+	u64 core2_load = 0;
+	bool new_assignment = false;
+	u32 fps;
+	int ret;
 
-	cu.video_core_enable_mask = HFI_CORE_ID_1;
+	/*
+	 * VIDEO.IR.1.2 exposes two independently selectable video cores.  Keep
+	 * each session on one core and place new sessions on the less
+	 * loaded core, matching the downstream msm_vidc policy.  Reserve the
+	 * assignment while holding core->lock so concurrent STREAMON calls cannot
+	 * both observe an empty core.
+	 */
+	mutex_lock(&core->lock);
+	if (!inst->hfi_core_id) {
+		list_for_each_entry(instance, &core->instances, list) {
+			if (instance == inst || !instance->hfi_session_opened ||
+			    !instance->hfi_core_id)
+				continue;
 
-	return hfi_gen1_set_property(inst, ptype, &cu, sizeof(cu));
+			fps = max(instance->frame_rate, instance->operating_rate);
+			/*
+			 * A freshly opened session starts at the MAXIMUM_FPS
+			 * placeholder until its first one-second QBUF window
+			 * lands.  Using that value here overstates a 4K session
+			 * about eightfold and would pin every later session onto
+			 * the remaining core.  Fall back to the default rate
+			 * until a measurement arrives.
+			 */
+			if (fps == MAXIMUM_FPS)
+				fps = DEFAULT_FPS;
+			fps = max(fps, 1U);
+			if (instance->hfi_core_id == HFI_CORE_ID_1)
+				core1_load += (u64)iris_get_mbpf(instance) * fps;
+			else if (instance->hfi_core_id == HFI_CORE_ID_2)
+				core2_load += (u64)iris_get_mbpf(instance) * fps;
+		}
+
+		if (inst->domain == DECODER &&
+		    core->iris_platform_data->legacy_vpu5 &&
+		    core->iris_platform_data->num_vpp_pipe > 1 &&
+		    core1_load > core2_load)
+			inst->hfi_core_id = HFI_CORE_ID_2;
+		else
+			inst->hfi_core_id = HFI_CORE_ID_1;
+		new_assignment = true;
+	}
+	cu.video_core_enable_mask = inst->hfi_core_id;
+	mutex_unlock(&core->lock);
+
+	ret = hfi_gen1_set_property(inst, ptype, &cu, sizeof(cu));
+	if (ret && new_assignment) {
+		mutex_lock(&core->lock);
+		if (inst->hfi_core_id == cu.video_core_enable_mask)
+			inst->hfi_core_id = 0;
+		mutex_unlock(&core->lock);
+		return ret;
+	}
+
+	if (inst->domain == DECODER)
+		dev_dbg(core->dev,
+			 "Iris1 v144: decoder codec=%p4cc assigned core=%u (loads %llu/%llu)\n",
+			 &inst->codec, cu.video_core_enable_mask, core1_load, core2_load);
+
+	return ret;
 }
 
 static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
@@ -776,20 +1103,23 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 		pixelformat = inst->fmt_dst->fmt.pix_mp.pixelformat;
 		if (iris_split_mode_enabled(inst)) {
 			fmt.buffer_type = HFI_BUFFER_OUTPUT;
-			fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ?
-				HFI_COLOR_FORMAT_NV12_UBWC : 0;
+			fmt.format = pixelformat == V4L2_PIX_FMT_P010 ?
+				HFI_COLOR_FORMAT_YUV420_TP10_UBWC :
+				HFI_COLOR_FORMAT_NV12_UBWC;
 
 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
 			if (ret)
 				return ret;
 
 			fmt.buffer_type = HFI_BUFFER_OUTPUT2;
-			fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ? HFI_COLOR_FORMAT_NV12 : 0;
+			fmt.format = pixelformat == V4L2_PIX_FMT_P010 ?
+				HFI_COLOR_FORMAT_P010 : HFI_COLOR_FORMAT_NV12;
 
 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
 		} else {
 			fmt.buffer_type = HFI_BUFFER_OUTPUT;
-			fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ? HFI_COLOR_FORMAT_NV12 : 0;
+			fmt.format = pixelformat == V4L2_PIX_FMT_P010 ?
+				HFI_COLOR_FORMAT_P010 : HFI_COLOR_FORMAT_NV12;
 
 			ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
 		}
@@ -807,20 +1137,33 @@ static int iris_hfi_gen1_set_format_constraints(struct iris_inst *inst, u32 plan
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
 	struct hfi_uncompressed_plane_actual_constraints_info pconstraint;
+	u32 stride_multiple;
+
+	stride_multiple = inst->fmt_dst->fmt.pix_mp.pixelformat ==
+		V4L2_PIX_FMT_P010 ? 256 : 128;
 
 	pconstraint.buffer_type = HFI_BUFFER_OUTPUT2;
 	pconstraint.num_planes = 2;
-	pconstraint.plane_format[0].stride_multiples = 128;
+	pconstraint.plane_format[0].stride_multiples = stride_multiple;
 	pconstraint.plane_format[0].max_stride = 8192;
 	pconstraint.plane_format[0].min_plane_buffer_height_multiple = 32;
 	pconstraint.plane_format[0].buffer_alignment = 256;
 
-	pconstraint.plane_format[1].stride_multiples = 128;
+	pconstraint.plane_format[1].stride_multiples = stride_multiple;
 	pconstraint.plane_format[1].max_stride = 8192;
 	pconstraint.plane_format[1].min_plane_buffer_height_multiple = 16;
 	pconstraint.plane_format[1].buffer_alignment = 256;
 
 	return hfi_gen1_set_property(inst, ptype, &pconstraint, sizeof(pconstraint));
+}
+
+static bool iris_hfi_gen1_p010_capture_configured(struct iris_inst *inst)
+{
+	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+
+	return inst->core->iris_platform_data->legacy_vpu5 &&
+		inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 &&
+		vb2_is_streaming(dst_q) && inst->fw_min_count;
 }
 
 static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
@@ -839,17 +1182,32 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 
 	if (inst->domain == DECODER) {
 		if (iris_split_mode_enabled(inst)) {
+			struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+			u32 dpb_count = iris_vpu_buf_count(inst, BUF_DPB);
+			u32 primary_count = VIDEO_MAX_FRAME;
+			u32 secondary_count = dpb_count;
+
+			/*
+			 * When OUTPUT restarts with a configured P010 CAPTURE
+			 * queue, preserve its negotiated capture and DPB counts.
+			 * Only the first sequence needs provisional counts.
+			 */
+			if (iris_hfi_gen1_p010_capture_configured(inst)) {
+				primary_count = dpb_count;
+				secondary_count = vb2_get_num_buffers(dst_q);
+			}
+
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			buf_count.count_actual = primary_count;
+			buf_count.count_min_host = primary_count;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 			if (ret)
 				return ret;
 
 			buf_count.type = HFI_BUFFER_OUTPUT2;
-			buf_count.count_actual = iris_vpu_buf_count(inst, BUF_DPB);
-			buf_count.count_min_host = iris_vpu_buf_count(inst, BUF_DPB);
+			buf_count.count_actual = secondary_count;
+			buf_count.count_min_host = secondary_count;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		} else {
@@ -877,15 +1235,16 @@ static int iris_hfi_gen1_set_multistream(struct iris_inst *inst, u32 plane)
 	int ret;
 
 	if (iris_split_mode_enabled(inst)) {
-		multi.buffer_type = HFI_BUFFER_OUTPUT;
-		multi.enable = 0;
+		/* Keep one output enabled throughout the split-mode transition. */
+		multi.buffer_type = HFI_BUFFER_OUTPUT2;
+		multi.enable = 1;
 
 		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
 		if (ret)
 			return ret;
 
-		multi.buffer_type = HFI_BUFFER_OUTPUT2;
-		multi.enable = 1;
+		multi.buffer_type = HFI_BUFFER_OUTPUT;
+		multi.enable = 0;
 
 		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
 	} else {
@@ -913,7 +1272,11 @@ static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 
 	if (iris_split_mode_enabled(inst)) {
 		bufsz.type = HFI_BUFFER_OUTPUT;
-		bufsz.size = inst->core->iris_platform_data->get_vpu_buffer_size(inst, BUF_DPB);
+		bufsz.size = iris_vpu_buf_size(inst, BUF_DPB);
+		/* A running CAPTURE queue already has firmware-sized DPBs. */
+		if (iris_hfi_gen1_p010_capture_configured(inst) && inst->buffers[BUF_DPB].size)
+			bufsz.size = inst->buffers[BUF_DPB].size;
+
 
 		ret = hfi_gen1_set_property(inst, ptype, &bufsz, sizeof(bufsz));
 		if (ret)
@@ -940,18 +1303,190 @@ static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 	return ret;
 }
 
+static int iris_hfi_gen1_get_buffer_requirements(struct iris_inst *inst)
+{
+	struct hfi_session_get_property_pkt packet = {
+		.shdr.hdr.size = sizeof(packet),
+		.shdr.hdr.pkt_type = HFI_CMD_SESSION_GET_PROPERTY,
+		.shdr.session_id = inst->session_id,
+		.num_properties = 1,
+		.data = HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS,
+	};
+	int ret;
+
+	dev_dbg(inst->core->dev,
+		 "Iris1 v58: querying firmware buffer requirements before LOAD_RESOURCES\n");
+
+	reinit_completion(&inst->completion);
+	ret = iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	if (ret)
+		return ret;
+
+	return iris_wait_for_session_response(inst, false);
+}
+
+static int iris_hfi_gen1_set_first_capture_config(struct iris_inst *inst)
+{
+	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	const u32 count_ptype = HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL;
+	const u32 size_ptype = HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL;
+	const u32 frame_ptype = HFI_PROPERTY_PARAM_FRAME_SIZE;
+	struct hfi_buffer_count_actual count;
+	struct hfi_buffer_size_actual size;
+	struct hfi_framesize frame;
+	u32 dpb_count, output2_count;
+	int ret;
+
+	if (inst->capture_format_changed) {
+		ret = iris_hfi_gen1_set_raw_format(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			return ret;
+		ret = iris_hfi_gen1_set_format_constraints(inst,
+						    V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			return ret;
+		inst->capture_format_changed = false;
+	}
+
+	dpb_count = iris_vpu_buf_count(inst, BUF_DPB);
+	output2_count = vb2_get_num_buffers(dst_q);
+
+	if (!dpb_count || !output2_count) {
+		dev_err(inst->core->dev,
+			"Iris1 v64: invalid first capture counts: codec=%p4cc output2=%u dpb=%u\n",
+			&inst->codec, output2_count, dpb_count);
+		return -EINVAL;
+	}
+
+	frame.buffer_type = HFI_BUFFER_OUTPUT2;
+	frame.width = inst->fmt_src->fmt.pix_mp.width;
+	frame.height = inst->fmt_src->fmt.pix_mp.height;
+
+	ret = hfi_gen1_set_property(inst, frame_ptype, &frame, sizeof(frame));
+	if (ret)
+		return ret;
+
+	/* Query the pool after the firmware sees the new OUTPUT2 geometry. */
+	ret = iris_hfi_gen1_get_buffer_requirements(inst);
+	if (ret)
+		return ret;
+
+	count.type = HFI_BUFFER_OUTPUT2;
+	count.count_actual = output2_count;
+	count.count_min_host = output2_count;
+
+	ret = hfi_gen1_set_property(inst, count_ptype, &count, sizeof(count));
+	if (ret)
+		return ret;
+
+	size.type = HFI_BUFFER_OUTPUT2;
+	size.size = inst->buffers[BUF_OUTPUT].size;
+
+	dev_dbg(inst->core->dev,
+		 "Iris1 v65: codec=%p4cc output2 width=%u height=%u actual=%u min_host=%u size=%u\n",
+		 &inst->codec,
+		 frame.width, frame.height, count.count_actual,
+		 count.count_min_host, size.size);
+
+	ret = hfi_gen1_set_property(inst, size_ptype, &size, sizeof(size));
+	if (ret)
+		return ret;
+
+	/*
+	 * A sequence change clears both decoder output sizes in VIDEO.IR.1.2.
+	 * HEVC happens to retain the compressed OUTPUT size, but VP9 rejects
+	 * SESSION_CONTINUE unless the host restores both OUTPUT and OUTPUT2.
+	 */
+	size.type = HFI_BUFFER_OUTPUT;
+	size.size = inst->fw_buffer_sizes[BUF_DPB] ?:
+		iris_vpu_buf_size(inst, BUF_DPB);
+
+	dev_dbg(inst->core->dev,
+		 "Iris1 v65: codec=%p4cc internal dpb size=%u\n",
+		 &inst->codec, size.size);
+
+	ret = hfi_gen1_set_property(inst, size_ptype, &size, sizeof(size));
+	if (ret)
+		return ret;
+
+	/*
+	 * In split mode HFI_BUFFER_OUTPUT is the firmware-owned compressed
+	 * DPB, while OUTPUT2 is the client-visible linear capture stream.
+	 * The initial configuration uses VIDEO_MAX_FRAME before firmware has
+	 * reported the sequence requirements.  Before SESSION_CONTINUE,
+	 * replace that placeholder with the exact minimum number of DPBs which
+	 * iris_create_internal_buffers() is about to allocate and queue.  The
+	 * downstream SM8150 driver makes the same adjustment for split-mode DPBs.
+	 */
+	count.type = HFI_BUFFER_OUTPUT;
+	count.count_actual = dpb_count;
+	count.count_min_host = dpb_count;
+
+	dev_dbg(inst->core->dev,
+		 "Iris1 v65: codec=%p4cc internal dpb actual=%u min_host=%u queued=%u\n",
+		 &inst->codec, count.count_actual,
+		 count.count_min_host, dpb_count);
+
+	return hfi_gen1_set_property(inst, count_ptype, &count, sizeof(count));
+}
+
+/*
+ * Firmware derives num_units_in_tick from the VUI time scale and the
+ * programmed Q16 frame rate. Use the reduced rate's time scale when the
+ * firmware can round back to its exact tick interval.
+ */
+static u32 iris_hfi_gen1_vui_time_scale(const struct v4l2_fract *interval,
+					u32 framerate)
+{
+	u32 divisor = gcd(interval->numerator, interval->denominator);
+	u32 ticks = interval->numerator / divisor;
+	u64 time_scale = 2ULL * (interval->denominator / divisor);
+
+	if (time_scale <= NSEC_PER_SEC &&
+	    DIV_ROUND_CLOSEST_ULL(time_scale << 15, framerate) == ticks)
+		return time_scale;
+
+	return NSEC_PER_SEC;
+}
+
 static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_CONFIG_FRAME_RATE;
 	struct hfi_framerate frate;
+	struct hfi_h264_vui_timing_info vui = {
+		.enable = 1,
+		.fixed_framerate = !inst->fw_caps[FRAME_SKIP_MODE].value,
+		.time_scale = NSEC_PER_SEC,
+	};
+	int ret;
 
-	if (V4L2_TYPE_IS_OUTPUT(plane))
+	/* Send the encoder cadence before Gen1 loads session resources. */
+	if (inst->domain == ENCODER &&
+	    inst->core->iris_platform_data->legacy_vpu5) {
+		if (!V4L2_TYPE_IS_OUTPUT(plane))
+			return 0;
+	} else if (V4L2_TYPE_IS_OUTPUT(plane)) {
 		return 0;
+	}
 
 	frate.buffer_type = HFI_BUFFER_OUTPUT;
-	frate.framerate = inst->frame_rate << 16;
+	if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5)
+		frate.framerate = DIV_ROUND_CLOSEST_ULL((u64)inst->coded_interval.denominator << 16,
+						     inst->coded_interval.numerator);
+	else
+		frate.framerate = inst->frame_rate << 16;
 
-	return hfi_gen1_set_property(inst, ptype, &frate, sizeof(frate));
+	ret = hfi_gen1_set_property(inst, ptype, &frate, sizeof(frate));
+	if (ret || inst->domain != ENCODER ||
+	    (inst->codec != V4L2_PIX_FMT_H264 && inst->codec != V4L2_PIX_FMT_HEVC) ||
+	    !inst->core->iris_platform_data->legacy_vpu5)
+		return ret;
+
+	if (inst->codec == V4L2_PIX_FMT_H264)
+		vui.time_scale = iris_hfi_gen1_vui_time_scale(&inst->coded_interval,
+							     frate.framerate);
+	return hfi_gen1_set_property(inst, HFI_PROPERTY_PARAM_VENC_H264_VUI_TIMING_INFO,
+				     &vui, sizeof(vui));
 }
 
 static int iris_hfi_gen1_set_stride(struct iris_inst *inst, u32 plane)
@@ -981,6 +1516,29 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 	u32 config_params_size, i, j;
 	const u32 *config_params;
 	int ret;
+
+	/*
+	 * The initial input configuration already describes both decoder
+	 * output streams.  VIDEO.IR.1.2 accepts the duplicate configuration
+	 * for some H.264 streams, but replaying input/count/multistream properties
+	 * after sequence discovery can invalidate the firmware's output setup.
+	 * Downstream configures the capture format before streaming and does
+	 * not replay the complete input property list at capture STREAMON.
+	 * Update only the client-visible output2 geometry/count/size and the
+	 * firmware-owned DPB count after the sequence-change event.
+	 */
+	if (inst->domain == DECODER && V4L2_TYPE_IS_CAPTURE(plane) &&
+	    ((core->iris_platform_data->legacy_vpu5 &&
+	      (inst->codec == V4L2_PIX_FMT_H264 || inst->codec == V4L2_PIX_FMT_VP8)) ||
+	     inst->codec == V4L2_PIX_FMT_HEVC ||
+	     inst->codec == V4L2_PIX_FMT_VP9) &&
+	    (core->iris_platform_data->legacy_vpu5 ||
+	     inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
+		dev_dbg(inst->core->dev,
+			 "Iris1 v65: applying first capture config for codec %p4cc\n",
+			 &inst->codec);
+		return iris_hfi_gen1_set_first_capture_config(inst);
+	}
 
 	static const struct iris_hfi_prop_type_handle vdec_prop_type_handle_inp_arr[] = {
 		{HFI_PROPERTY_PARAM_FRAME_SIZE,
@@ -1053,6 +1611,35 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 				break;
 			}
 		}
+	}
+
+	if (V4L2_TYPE_IS_OUTPUT(plane)) {
+		inst->vpu5_rate_mode_before_query =
+			inst->domain == ENCODER && core->iris_platform_data->legacy_vpu5 &&
+			inst->codec == V4L2_PIX_FMT_H264 &&
+			inst->fw_caps[BITRATE_MODE].value == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR &&
+			inst->fw_caps[FRAME_RC_ENABLE].value &&
+			!inst->fw_caps[FRAME_SKIP_MODE].value;
+		if (inst->vpu5_rate_mode_before_query) {
+			/*
+			 * VPU5 initializes H.264 VBR while determining its
+			 * buffer requirements. Supply the selected rate and
+			 * quantizer bounds before that query.
+			 */
+			ret = iris_set_bitrate_mode_gen1(inst, BITRATE_MODE);
+			if (ret)
+				return ret;
+
+			ret = iris_set_bitrate(inst, BITRATE);
+			if (ret)
+				return ret;
+
+			ret = iris_set_qp_range(inst, MIN_FRAME_QP_H264);
+			if (ret)
+				return ret;
+		}
+
+		return iris_hfi_gen1_get_buffer_requirements(inst);
 	}
 
 	return 0;

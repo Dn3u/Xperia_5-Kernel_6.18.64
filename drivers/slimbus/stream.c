@@ -206,7 +206,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	int num_ports, i, port_id, prrate, ret;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
@@ -214,6 +214,16 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	}
 
 	num_ports = hweight32(cfg->port_mask);
+	if (!num_ports)
+		return -EINVAL;
+
+	prrate = slim_get_prate_code(cfg->rate);
+	if (prrate < 0) {
+		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
+			cfg->rate);
+		return prrate;
+	}
+
 	rt->ports = kcalloc(num_ports, sizeof(*port), GFP_KERNEL);
 	if (!rt->ports)
 		return -ENOMEM;
@@ -222,13 +232,6 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	rt->rate = cfg->rate;
 	rt->bps = cfg->bps;
 	rt->direction = cfg->direction;
-
-	prrate = slim_get_prate_code(cfg->rate);
-	if (prrate < 0) {
-		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
-			cfg->rate);
-		return prrate;
-	}
 
 	if (cfg->rate % ctrl->a_framer->superfreq) {
 		/*
@@ -252,7 +255,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		port->id = port_id;
 		port->ch.prrate = prrate;
 		port->ch.id = cfg->chs[i];
-		port->ch.data_fmt = SLIM_CH_DATA_FMT_NOT_DEFINED;
+		port->ch.data_fmt = cfg->data_fmt;
 		port->ch.aux_fmt = SLIM_CH_AUX_FMT_NOT_APPLICABLE;
 		port->ch.state = SLIM_CH_STATE_ALLOCATED;
 
@@ -261,11 +264,22 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
+		if (ret)
+			goto err_disconnect;
+
 		i++;
 	}
 
 	return 0;
+
+err_disconnect:
+	while (i > 0)
+		slim_disconnect_port(rt, &rt->ports[--i]);
+	kfree(rt->ports);
+	rt->ports = NULL;
+	rt->num_ports = 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_prepare);
 
@@ -419,8 +433,15 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	if (ctrl->disable_stream)
-		ctrl->disable_stream(stream);
+	if (ctrl->disable_stream) {
+		ret = ctrl->disable_stream(stream);
+		if (ret != -EOPNOTSUPP) {
+			if (!ret)
+				for (i = 0; i < stream->num_ports; i++)
+					stream->ports[i].ch.state = SLIM_CH_STATE_REMOVED;
+			return ret;
+		}
+	}
 
 	ret = slim_do_transfer(ctrl, &txn);
 	if (ret)
@@ -463,6 +484,34 @@ int slim_stream_unprepare(struct slim_stream_runtime *stream)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(slim_stream_unprepare);
+
+/**
+ * slim_stream_unprepare_removed() - release an already removed stream
+ * @stream: instance of slim stream runtime to unprepare
+ *
+ * Use when the controller has already removed the channels and the codec
+ * shuts down its port directly. No disconnect message is sent.
+ *
+ * Return: zero on success, or -EINVAL if no removed stream is prepared.
+ */
+int slim_stream_unprepare_removed(struct slim_stream_runtime *stream)
+{
+	int i;
+
+	if (!stream->ports || !stream->num_ports)
+		return -EINVAL;
+
+	for (i = 0; i < stream->num_ports; i++)
+		if (stream->ports[i].ch.state != SLIM_CH_STATE_REMOVED)
+			return -EINVAL;
+
+	kfree(stream->ports);
+	stream->ports = NULL;
+	stream->num_ports = 0;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(slim_stream_unprepare_removed);
 
 /**
  * slim_stream_free() - Free a SLIMbus Stream

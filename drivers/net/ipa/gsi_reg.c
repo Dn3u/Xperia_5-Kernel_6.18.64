@@ -15,7 +15,8 @@ static bool gsi_reg_id_valid(struct gsi *gsi, enum gsi_reg_id reg_id)
 	switch (reg_id) {
 	case INTER_EE_SRC_CH_IRQ_MSK:
 	case INTER_EE_SRC_EV_CH_IRQ_MSK:
-		return gsi->version >= IPA_VERSION_3_5;
+		return gsi->version >= IPA_VERSION_3_5 &&
+		       gsi->version != IPA_VERSION_4_1;
 
 	case HW_PARAM_2:
 		return gsi->version >= IPA_VERSION_3_5_1;
@@ -96,6 +97,7 @@ static const struct regs *gsi_regs(struct gsi *gsi)
 	case IPA_VERSION_3_5_1:
 		return &gsi_regs_v3_5_1;
 
+	case IPA_VERSION_4_1:
 	case IPA_VERSION_4_2:
 		return &gsi_regs_v4_0;
 

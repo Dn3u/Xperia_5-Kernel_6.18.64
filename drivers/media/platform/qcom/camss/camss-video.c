@@ -7,6 +7,7 @@
  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <media/media-entity.h>
 #include <media/v4l2-dev.h>
@@ -15,6 +16,7 @@
 #include <media/v4l2-mc.h>
 #include <media/videobuf2-dma-sg.h>
 
+#include "camss-csid.h"
 #include "camss-video.h"
 #include "camss.h"
 
@@ -240,11 +242,97 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	return ret;
 }
 
+struct camss_stream_ref {
+	struct list_head node;
+	struct v4l2_subdev *sd;
+	unsigned int users;
+};
+
+static struct csid_device *camss_find_csid(struct camss *camss,
+					   struct v4l2_subdev *sd)
+{
+	unsigned int i;
+
+	for (i = 0; i < camss->res->csid_num; i++)
+		if (&camss->csid[i].subdev == sd)
+			return &camss->csid[i];
+	return NULL;
+}
+
+static void camss_video_drain_rdi(struct camss_video *video)
+{
+	struct media_entity *entity = &video->vdev.entity;
+
+	while (entity->pads[0].flags & MEDIA_PAD_FL_SINK) {
+		struct media_pad *remote = media_pad_remote_pad_first(&entity->pads[0]);
+		struct csid_device *csid;
+
+		if (!remote || !is_media_entity_v4l2_subdev(remote->entity))
+			return;
+		entity = remote->entity;
+		csid = camss_find_csid(video->camss, media_entity_to_v4l2_subdev(entity));
+		if (csid && remote->index >= MSM_CSID_PAD_FIRST_SRC) {
+			csid_aux_branch(csid, remote->index - MSM_CSID_PAD_FIRST_SRC,
+					 false, true);
+			return;
+		}
+	}
+}
+
+/* Called with stream_lock held while a media pipeline pins the graph. */
+static int camss_video_set_stream(struct camss *camss, struct v4l2_subdev *sd,
+				  unsigned int pad, bool enable)
+{
+	struct camss_stream_ref *ref;
+	struct csid_device *csid = camss_find_csid(camss, sd);
+	unsigned int rdi = pad - MSM_CSID_PAD_FIRST_SRC;
+	int ret;
+
+	list_for_each_entry(ref, &camss->stream_refs, node) {
+		if (ref->sd != sd)
+			continue;
+		if (enable) {
+			if (csid)
+				csid_aux_branch(csid, rdi, true, true);
+			ref->users++;
+			return 0;
+		}
+		if (--ref->users)
+			return 0;
+		ret = v4l2_subdev_call(sd, video, s_stream, 0);
+		list_del(&ref->node);
+		kfree(ref);
+		return ret == -ENOIOCTLCMD ? 0 : ret;
+	}
+
+	if (!enable)
+		return -EINVAL;
+
+	ref = kzalloc(sizeof(*ref), GFP_KERNEL);
+	if (!ref)
+		return -ENOMEM;
+
+	if (csid)
+		csid_aux_branch(csid, rdi, true, false);
+	ret = v4l2_subdev_call(sd, video, s_stream, 1);
+	if (ret && ret != -ENOIOCTLCMD) {
+		if (csid)
+			csid_aux_branch(csid, rdi, false, false);
+		kfree(ref);
+		return ret;
+	}
+
+	ref->sd = sd;
+	ref->users = 1;
+	list_add(&ref->node, &camss->stream_refs);
+	return 0;
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
+	struct media_entity *entity, *failed_entity;
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
 	int ret;
@@ -259,6 +347,7 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret < 0)
 		goto error;
 
+	mutex_lock(&video->camss->stream_lock);
 	entity = &vdev->entity;
 	while (1) {
 		pad = &entity->pads[0];
@@ -272,13 +361,37 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
-		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
-		if (ret < 0 && ret != -ENOIOCTLCMD)
-			goto error;
+		ret = camss_video_set_stream(video->camss, subdev, pad->index, true);
+		if (ret < 0 && ret != -ENOIOCTLCMD) {
+			failed_entity = entity;
+			goto error_stop_subdevs;
+		}
 	}
 
+	mutex_unlock(&video->camss->stream_lock);
 	return 0;
 
+error_stop_subdevs:
+	camss_video_drain_rdi(video);
+	entity = &vdev->entity;
+	while (1) {
+		pad = &entity->pads[0];
+		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+			break;
+
+		pad = media_pad_remote_pad_first(pad);
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+			break;
+
+		entity = pad->entity;
+		if (entity == failed_entity)
+			break;
+
+		subdev = media_entity_to_v4l2_subdev(entity);
+		camss_video_set_stream(video->camss, subdev, pad->index, false);
+	}
+
+	mutex_unlock(&video->camss->stream_lock);
 error:
 	video_device_pipeline_stop(vdev);
 
@@ -297,6 +410,8 @@ static void video_stop_streaming(struct vb2_queue *q)
 	struct v4l2_subdev *subdev;
 	int ret;
 
+	mutex_lock(&video->camss->stream_lock);
+	camss_video_drain_rdi(video);
 	entity = &vdev->entity;
 	while (1) {
 		pad = &entity->pads[0];
@@ -310,14 +425,13 @@ static void video_stop_streaming(struct vb2_queue *q)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
+		ret = camss_video_set_stream(video->camss, subdev, pad->index, false);
+		if (ret && ret != -ENOIOCTLCMD)
+			dev_err(video->camss->dev,
+				"Failed to stop %s: %d\n", entity->name, ret);
 	}
 
+	mutex_unlock(&video->camss->stream_lock);
 	video_device_pipeline_stop(vdev);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
@@ -555,6 +669,92 @@ static int video_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	return 0;
 }
 
+static int video_enum_fmt_meta(struct file *file, void *fh,
+			       struct v4l2_fmtdesc *desc)
+{
+	if (desc->index)
+		return -EINVAL;
+
+	desc->pixelformat = V4L2_META_FMT_GENERIC_8;
+	desc->flags = V4L2_FMT_FLAG_META_LINE_BASED;
+
+	return 0;
+}
+
+static void video_fill_phase_meta(struct v4l2_meta_format *meta,
+				  const struct v4l2_pix_format_mplane *wire)
+{
+	u32 stride = wire->plane_fmt[0].bytesperline;
+
+	/* Preserve all payload bytes, including the RAW10 low bits. */
+	*meta = (struct v4l2_meta_format) {
+		.dataformat = V4L2_META_FMT_GENERIC_8,
+		.buffersize = wire->plane_fmt[0].sizeimage,
+		.width = stride,
+		.height = wire->height,
+		.bytesperline = stride,
+	};
+}
+
+static int video_get_phase_wire_format(struct camss_video *video,
+				       struct v4l2_format *wire)
+{
+	const struct v4l2_pix_format_mplane *pix = &wire->fmt.pix_mp;
+	int ret;
+
+	*wire = video->active_fmt;
+	ret = video_get_subdev_format(video, wire);
+	if (ret)
+		return ret;
+
+	/* The RDI metadata path uses a single packed ten-bit DMA plane. */
+	if (pix->num_planes != 1 ||
+	    pix->plane_fmt[0].bytesperline != pix->width * 10 / 8)
+		return -EPIPE;
+
+	return 0;
+}
+
+static int video_g_fmt_meta(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct camss_video *video = video_drvdata(file);
+
+	video_fill_phase_meta(&f->fmt.meta, &video->active_fmt.fmt.pix_mp);
+	return 0;
+}
+
+static int video_try_fmt_meta(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct camss_video *video = video_drvdata(file);
+	struct v4l2_format wire;
+	int ret;
+
+	ret = video_get_phase_wire_format(video, &wire);
+	if (ret)
+		return ret;
+
+	video_fill_phase_meta(&f->fmt.meta, &wire.fmt.pix_mp);
+	return 0;
+}
+
+static int video_s_fmt_meta(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct camss_video *video = video_drvdata(file);
+	struct v4l2_format wire;
+	int ret;
+
+	if (vb2_is_busy(&video->vb2_q))
+		return -EBUSY;
+
+	ret = video_get_phase_wire_format(video, &wire);
+	if (ret)
+		return ret;
+
+	video->active_fmt = wire;
+	video_fill_phase_meta(&f->fmt.meta, &wire.fmt.pix_mp);
+	return 0;
+}
+
 static int video_enum_input(struct file *file, void *fh,
 			    struct v4l2_input *input)
 {
@@ -581,6 +781,10 @@ static int video_s_input(struct file *file, void *fh, unsigned int input)
 
 static const struct v4l2_ioctl_ops msm_vid_ioctl_ops = {
 	.vidioc_querycap		= video_querycap,
+	.vidioc_enum_fmt_meta_cap	= video_enum_fmt_meta,
+	.vidioc_g_fmt_meta_cap		= video_g_fmt_meta,
+	.vidioc_s_fmt_meta_cap		= video_s_fmt_meta,
+	.vidioc_try_fmt_meta_cap		= video_try_fmt_meta,
 	.vidioc_enum_fmt_vid_cap	= video_enum_fmt,
 	.vidioc_enum_framesizes		= video_enum_framesizes,
 	.vidioc_g_fmt_vid_cap_mplane	= video_g_fmt,
@@ -651,6 +855,12 @@ static int msm_video_init_format(struct camss_video *video)
 		},
 	};
 
+	if (video->vb2_q.type == V4L2_BUF_TYPE_META_CAPTURE) {
+		format.fmt.pix_mp.width = 128;
+		format.fmt.pix_mp.height = 736;
+		format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_SGRBG10P;
+	}
+
 	ret = __video_try_fmt(video, &format);
 	if (ret < 0)
 		return ret;
@@ -688,7 +898,10 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	q->drv_priv = video;
 	q->mem_ops = &vb2_dma_sg_memops;
 	q->ops = &msm_video_vb2_q_ops;
-	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	/* On Xperia 5, RDI1 captures metadata from the active sensor. */
+	q->type = of_machine_is_compatible("sony,bahamut-generic") &&
+		  !strcmp(name, "msm_vfe0_video1") ?
+		  V4L2_BUF_TYPE_META_CAPTURE : V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->buf_struct_size = sizeof(struct camss_buffer);
@@ -717,8 +930,10 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	}
 
 	vdev->fops = &msm_vid_fops;
-	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING
-			  | V4L2_CAP_READWRITE | V4L2_CAP_IO_MC;
+	vdev->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_READWRITE |
+			    V4L2_CAP_IO_MC;
+	vdev->device_caps |= q->type == V4L2_BUF_TYPE_META_CAPTURE ?
+			    V4L2_CAP_META_CAPTURE : V4L2_CAP_VIDEO_CAPTURE_MPLANE;
 	vdev->ioctl_ops = &msm_vid_ioctl_ops;
 	vdev->release = msm_video_release;
 	vdev->v4l2_dev = v4l2_dev;

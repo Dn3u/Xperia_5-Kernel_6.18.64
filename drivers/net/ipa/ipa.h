@@ -8,6 +8,7 @@
 
 #include <linux/notifier.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "gsi.h"
 #include "ipa_endpoint.h"
@@ -39,6 +40,8 @@ struct ipa_smp2p;
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
  * @uc_loaded:		true after microcontroller has reported it's ready
+ * @uc_trace_work:	Samples IPA 4.1 during initial modem handshakes
+ * @uc_trace_left:	Remaining samples in the current trace
  * @reg_virt:		Virtual address used for IPA register access
  * @regs:		IPA register definitions
  * @mem_addr:		DMA address of IPA-local memory space
@@ -89,6 +92,8 @@ struct ipa {
 	struct ipa_interrupt *interrupt;
 	bool uc_powered;
 	bool uc_loaded;
+	struct delayed_work uc_trace_work;
+	unsigned int uc_trace_left;
 
 	void __iomem *reg_virt;
 	const struct regs *regs;

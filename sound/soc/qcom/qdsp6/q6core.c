@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/completion.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
 #include <linux/kernel.h>
@@ -10,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/jiffies.h>
+#include <linux/delay.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6core.h"
 #include "q6dsp-errno.h"
@@ -22,6 +24,17 @@
 #define AVCS_GET_VERSIONS_RSP   0x00012906
 #define AVCS_CMD_GET_FWK_VERSION	0x001292c
 #define AVCS_CMDRSP_GET_FWK_VERSION	0x001292d
+#define AVCS_CMD_REGISTER_TOPOLOGIES	0x00012923
+#define AVCS_INLINE_TOPOLOGY_MAX	256
+
+struct avcs_cmd_register_topologies {
+	struct apr_hdr hdr;
+	u32 address_lsw;
+	u32 address_msw;
+	u32 map_handle;
+	u32 size;
+	u8 data[];
+} __packed;
 
 struct avcs_svc_info {
 	uint32_t service_id;
@@ -63,9 +76,16 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	struct completion topology_reply;
+	u32 topology_token;
+	u32 topology_status;
+	size_t registered_topology_size;
+	u8 registered_topology[AVCS_INLINE_TOPOLOGY_MAX];
 };
 
 static struct q6core *g_core;
+/* Serialize inline registration against removal of the APR core device. */
+static DEFINE_MUTEX(q6core_lifecycle_lock);
 
 static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
@@ -76,8 +96,16 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	result = data->payload;
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT:{
+		if (data->payload_size < sizeof(*result))
+			return -EINVAL;
 		result = data->payload;
 		switch (result->opcode) {
+		case AVCS_CMD_REGISTER_TOPOLOGIES:
+			if (hdr->token == READ_ONCE(core->topology_token)) {
+				core->topology_status = result->status;
+				complete(&core->topology_reply);
+			}
+			return 0;
 		case AVCS_GET_VERSIONS:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->get_version_supported = false;
@@ -236,6 +264,32 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	return false;
 }
 
+/*
+ * Bahamut firmware can answer both commands before its version inventory
+ * is available. Retry the framework query within the first probe instead
+ * of permanently caching that early response.
+ */
+static void q6core_query_versions(struct q6core *core)
+{
+	bool retry = of_machine_is_compatible("sony,bahamut-generic");
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	int status;
+
+	status = q6core_get_fwk_versions(core);
+	if (status == -ENOTSUPP)
+		q6core_get_svc_versions(core);
+
+	if (retry && !core->fwk_version_supported && !core->get_version_supported) {
+		while (time_before(jiffies, deadline)) {
+			msleep(25);
+			q6core_get_fwk_versions(core);
+			if (core->fwk_version_supported)
+				break;
+		}
+	}
+
+}
+
 /**
  * q6core_get_svc_api_info() - Get version number of a service.
  *
@@ -254,8 +308,7 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 	mutex_lock(&g_core->lock);
 	if (!g_core->is_version_requested) {
-		if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
-			q6core_get_svc_versions(g_core);
+		q6core_query_versions(g_core);
 		g_core->is_version_requested = true;
 	}
 
@@ -325,17 +378,89 @@ bool q6core_is_adsp_ready(void)
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
 
-static int q6core_probe(struct apr_device *adev)
+
+int q6core_register_inline_topology(const void *data, size_t size)
 {
-	g_core = kzalloc(sizeof(*g_core), GFP_KERNEL);
-	if (!g_core)
+	struct avcs_cmd_register_topologies *pkt;
+	struct q6core *core;
+	int ret;
+
+	if (!size || size > AVCS_INLINE_TOPOLOGY_MAX || !IS_ALIGNED(size, 4))
+		return -EINVAL;
+
+	pkt = kzalloc(struct_size(pkt, data, size), GFP_KERNEL);
+	if (!pkt)
 		return -ENOMEM;
 
-	dev_set_drvdata(&adev->dev, g_core);
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	pkt->hdr.pkt_size = struct_size(pkt, data, size);
+	pkt->hdr.opcode = AVCS_CMD_REGISTER_TOPOLOGIES;
+	/* A zero map handle selects the topology bytes carried in the packet. */
+	pkt->size = size;
+	memcpy(pkt->data, data, size);
 
-	mutex_init(&g_core->lock);
-	g_core->adev = adev;
-	init_waitqueue_head(&g_core->wait);
+	mutex_lock(&q6core_lifecycle_lock);
+	core = g_core;
+	if (!core) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	mutex_lock(&core->lock);
+	/* The DSP retains the definition for the lifetime of the APR core. */
+	if (core->registered_topology_size == size &&
+	    !memcmp(core->registered_topology, data, size)) {
+		ret = 0;
+		goto unlock_core;
+	}
+
+	pkt->hdr.token = core->topology_token + 1;
+	WRITE_ONCE(core->topology_token, pkt->hdr.token);
+	reinit_completion(&core->topology_reply);
+	ret = apr_send_pkt(core->adev, (struct apr_pkt *)pkt);
+	if (ret < 0)
+		goto unlock_core;
+
+	if (!wait_for_completion_timeout(&core->topology_reply, msecs_to_jiffies(500))) {
+		ret = -ETIMEDOUT;
+	} else if (core->topology_status == ADSP_EOK ||
+		   core->topology_status == ADSP_EALREADY) {
+		memcpy(core->registered_topology, data, size);
+		core->registered_topology_size = size;
+		ret = 0;
+	} else {
+		dev_warn(&core->adev->dev, "custom topology rejected by DSP: %#x\n",
+			 core->topology_status);
+		ret = -EIO;
+	}
+
+unlock_core:
+	mutex_unlock(&core->lock);
+out:
+	mutex_unlock(&q6core_lifecycle_lock);
+	kfree(pkt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6core_register_inline_topology);
+
+static int q6core_probe(struct apr_device *adev)
+{
+	struct q6core *core;
+
+	core = kzalloc(sizeof(*core), GFP_KERNEL);
+	if (!core)
+		return -ENOMEM;
+
+	dev_set_drvdata(&adev->dev, core);
+	mutex_init(&core->lock);
+	core->adev = adev;
+	init_waitqueue_head(&core->wait);
+	init_completion(&core->topology_reply);
+
+	mutex_lock(&q6core_lifecycle_lock);
+	g_core = core;
+	mutex_unlock(&q6core_lifecycle_lock);
 	return 0;
 }
 
@@ -343,12 +468,15 @@ static void q6core_exit(struct apr_device *adev)
 {
 	struct q6core *core = dev_get_drvdata(&adev->dev);
 
+	mutex_lock(&q6core_lifecycle_lock);
+	if (g_core == core)
+		g_core = NULL;
+	mutex_unlock(&q6core_lifecycle_lock);
+
 	if (core->fwk_version_supported)
 		kfree(core->fwk_version);
 	if (core->get_version_supported)
 		kfree(core->svc_version);
-
-	g_core = NULL;
 	kfree(core);
 }
 

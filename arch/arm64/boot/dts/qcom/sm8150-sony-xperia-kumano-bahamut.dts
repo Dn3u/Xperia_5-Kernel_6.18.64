@@ -11,10 +11,131 @@
 	model = "Sony Xperia 5";
 	compatible = "sony,bahamut-generic", "qcom,sm8150";
 	chassis-type = "handset";
+
+	battery: battery {
+		compatible = "simple-battery";
+		constant-charge-current-max-microamp = <500000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
+	};
+
+	ts_vddio: regulator-ts-vddio {
+		compatible = "regulator-fixed";
+		regulator-name = "ts-vddio";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vreg_l14a_1p8>;
+		gpio = <&pm8150l_gpios 1 GPIO_ACTIVE_LOW>;
+		startup-delay-us = <1000>;
+	};
+
+	ts_vddh: regulator-ts-vddh {
+		compatible = "regulator-fixed";
+		regulator-name = "ts-vddh";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		vin-supply = <&vreg_l17a_3p0>;
+		gpio = <&pm8150b_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
 };
 
 &framebuffer {
 	width = <1080>;
 	height = <2520>;
 	stride = <(1080 * 4)>;
+};
+
+&i2c10 {
+	touchscreen@48 {
+		compatible = "samsung,s6sy761";
+		panel = <&bahamut_panel>;
+		reg = <0x48>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <122 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 54 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&ts_vddio>;
+		avdd-supply = <&ts_vddh>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_default>;
+	};
+};
+
+&pm8150b_adc {
+	channel@7 {
+		reg = <ADC5_USB_IN_I>;
+		qcom,pre-scaling = <1 1>;
+		label = "usb_in_i_uv";
+	};
+
+	channel@8 {
+		reg = <ADC5_USB_IN_V_16>;
+		qcom,pre-scaling = <1 16>;
+		label = "usb_in_v_div_16";
+	};
+
+	channel@83 {
+		reg = <ADC5_VPH_PWR>;
+		qcom,pre-scaling = <1 3>;
+		label = "vph_pwr";
+	};
+};
+
+&pm8150b_charger {
+	monitored-battery = <&battery>;
+	qcom,usb-input-max-microamp = <500000>;
+	qcom,jeita-hard-thresholds = <0x181d 0x5314>;
+	status = "okay";
+};
+
+&pm8150b_fg {
+	status = "okay";
+};
+
+&tlmm {
+	ts_default: touchscreen-default-state {
+		pins = "gpio54", "gpio122";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+
+&vreg_l17a_3p0 {
+	regulator-min-microvolt = <3000000>;
+};
+
+&wifi {
+	vdd-0.8-cx-mx-supply = <&vreg_l1a_0p75>;
+	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
+	vdd-1.3-rfa-supply = <&vreg_l2c_1p3>;
+	vdd-3.3-ch0-supply = <&vreg_l11c_3p3>;
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+};
+&mdss_dsi0 {
+	/delete-property/ assigned-clock-parents;
+	status = "okay";
+
+	bahamut_panel: panel@0 {
+		compatible = "sony,bahamut-panel";
+		reg = <0>;
+
+		port {
+			bahamut_panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&bahamut_panel_in>;
 };

@@ -11,6 +11,8 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/platform_device.h>
+#include <linux/power/qcom-smb5.h>
+#include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -34,6 +36,28 @@ static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
 	return 0;
 }
 
+static int qcom_pmic_typec_prepare_sink(struct tcpc_dev *tcpc, u32 mv)
+{
+	return qcom_smb5_pd_input(tcpc_to_tcpm(tcpc)->charger, mv, 0, true);
+}
+
+static void qcom_pmic_typec_sink_contract(struct tcpc_dev *tcpc, bool active)
+{
+	qcom_smb5_update_pd_contract(tcpc_to_tcpm(tcpc)->charger, active);
+}
+
+static int qcom_pmic_typec_sink_limit(struct tcpc_dev *tcpc, u32 ma, u32 mv)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	int ret;
+
+	ret = qcom_smb5_pd_input(tcpm->charger, mv, ma, false);
+	if (ret)
+		dev_warn(tcpm->dev, "could not apply sink profile %u mV %u mA: %d\n",
+			 mv, ma, ret);
+	return ret;
+}
+
 static int qcom_pmic_typec_probe(struct platform_device *pdev)
 {
 	struct pmic_typec *tcpm;
@@ -41,7 +65,9 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	const struct pmic_typec_resources *res;
 	struct regmap *regmap;
-	struct auxiliary_device *bridge_dev;
+	struct auxiliary_device *bridge_dev = NULL;
+	struct device_node *phy __free(device_node) = NULL;
+	struct device_node *connector;
 	u32 base;
 	int ret;
 
@@ -55,6 +81,22 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 
 	tcpm->dev = dev;
 	tcpm->tcpc.init = qcom_pmic_typec_init;
+
+	if (device_property_present(dev, "qcom,smb5-charger")) {
+		if (!IS_REACHABLE(CONFIG_CHARGER_QCOM_SMB2))
+			return -EOPNOTSUPP;
+		tcpm->charger = devm_power_supply_get_by_reference(dev, "qcom,smb5-charger");
+		if (IS_ERR(tcpm->charger))
+			return dev_err_probe(dev, PTR_ERR(tcpm->charger), "SMB5 charger reference\n");
+		if (!tcpm->charger)
+			return -EPROBE_DEFER;
+		if (!device_link_add(dev, tcpm->charger->dev.parent,
+				     DL_FLAG_AUTOREMOVE_CONSUMER))
+			return -EINVAL;
+		tcpm->tcpc.prepare_sink_voltage = qcom_pmic_typec_prepare_sink;
+		tcpm->tcpc.set_current_limit = qcom_pmic_typec_sink_limit;
+		tcpm->tcpc.set_sink_pd_contract = qcom_pmic_typec_sink_contract;
+	}
 
 	regmap = dev_get_regmap(dev->parent, NULL);
 	if (!regmap) {
@@ -92,10 +134,14 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	if (!tcpm->tcpc.fwnode)
 		return -EINVAL;
 
-	bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpm->dev, to_of_node(tcpm->tcpc.fwnode));
-	if (IS_ERR(bridge_dev)) {
-		ret = PTR_ERR(bridge_dev);
-		goto fwnode_remove;
+	connector = to_of_node(tcpm->tcpc.fwnode);
+	phy = of_graph_get_remote_node(connector, 1, 0);
+	if (!drm_aux_bridge_owns_typec_hpd(phy, connector)) {
+		bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpm->dev, connector);
+		if (IS_ERR(bridge_dev)) {
+			ret = PTR_ERR(bridge_dev);
+			goto fwnode_remove;
+		}
 	}
 
 	tcpm->tcpm_port = tcpm_register_port(tcpm->dev, &tcpm->tcpc);
@@ -112,9 +158,11 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	if (ret)
 		goto port_stop;
 
-	ret = devm_drm_dp_hpd_bridge_add(tcpm->dev, bridge_dev);
-	if (ret)
-		goto pdphy_stop;
+	if (bridge_dev) {
+		ret = devm_drm_dp_hpd_bridge_add(tcpm->dev, bridge_dev);
+		if (ret)
+			goto pdphy_stop;
+	}
 
 	return 0;
 

@@ -14,7 +14,17 @@
 
 struct edid;
 
+/* A checked DP stream's optional BT.2020 VSC and HDR metadata packets. */
+struct msm_dp_color_state {
+	struct dp_sdp vsc_sdp;
+	struct dp_sdp hdr_sdp;
+	bool vsc_enabled;
+	bool hdr_enabled;
+	u8 max_bpc;
+};
+
 struct msm_dp_display_mode {
+	struct msm_dp_color_state color;
 	struct drm_display_mode drm_mode;
 	u32 bpp;
 	u32 h_active_low;
@@ -39,6 +49,7 @@ struct msm_dp_panel {
 	struct msm_dp_panel_psr psr_cap;
 	bool video_test;
 	bool vsc_sdp_supported;
+	bool color_needs_flush;
 	u32 hw_revision;
 
 	u32 max_dp_lanes;
@@ -63,6 +74,7 @@ void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel);
 
 void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp);
 void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel);
+void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel);
 
 /**
  * is_link_rate_valid() - validates the link rate

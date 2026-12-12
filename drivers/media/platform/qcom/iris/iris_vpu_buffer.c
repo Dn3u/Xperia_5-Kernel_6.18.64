@@ -556,6 +556,29 @@ static u32 iris_vpu_dec_scratch1_size(struct iris_inst *inst)
 		iris_vpu_dec_line_size(inst);
 }
 
+static inline
+u32 size_enc_single_pipe(u32 rc_type, u32 bitbin_size, u32 num_vpp_pipes,
+			 u32 frame_width, u32 frame_height, u32 lcu_size)
+{
+	u32 size_aligned_height = ALIGN((frame_height), lcu_size);
+	u32 size_aligned_width = ALIGN((frame_width), lcu_size);
+	u32 size_single_pipe_eval = 0, sao_bin_buffer_size = 0;
+	u32 padded_bin_sz;
+
+	if ((size_aligned_width * size_aligned_height) > (3840 * 2160))
+		size_single_pipe_eval = (bitbin_size / num_vpp_pipes);
+	else if (num_vpp_pipes > 2)
+		size_single_pipe_eval = bitbin_size / 2;
+	else
+		size_single_pipe_eval = bitbin_size;
+
+	sao_bin_buffer_size = (64 * ((((frame_width) + 32) * ((frame_height) + 32)) >> 10)) + 384;
+	padded_bin_sz = ALIGN(size_single_pipe_eval, 256);
+	size_single_pipe_eval = sao_bin_buffer_size + padded_bin_sz;
+
+	return ALIGN(size_single_pipe_eval, 256);
+}
+
 static inline u32 size_bin_bitstream_enc(u32 width, u32 height,
 					 u32 rc_type)
 {
@@ -844,27 +867,6 @@ u32 size_vpss_line_buf(u32 num_vpp_pipes_enc, u32 frame_height_coded,
 		      (((((max_t(u32, (frame_width_coded),
 				 (frame_height_coded)) + 3) >> 2) << 5) + 256) * 16)), 256);
 }
-static inline
-u32 size_vpss_line_buf_vpu33(u32 num_vpp_pipes_enc, u32 frame_height_coded,
-			     u32 frame_width_coded)
-{
-	u32 vpss_4tap_top, vpss_4tap_left, vpss_div2_top;
-	u32 vpss_div2_left, vpss_top_lb, vpss_left_lb;
-	u32 size_left, size_top;
-	u32 max_width_height;
-
-	max_width_height = max_t(u32, frame_width_coded, frame_height_coded);
-	vpss_4tap_top = ((((max_width_height * 2) + 3) >> 2) << 4) + 256;
-	vpss_4tap_left = (((8192 + 3) >> 2) << 5) + 64;
-	vpss_div2_top = (((max_width_height + 3) >> 2) << 4) + 256;
-	vpss_div2_left = ((((max_width_height * 2) + 3) >> 2) << 5) + 64;
-	vpss_top_lb = (frame_width_coded + 1) << 3;
-	vpss_left_lb = (frame_height_coded << 3) * num_vpp_pipes_enc;
-	size_left = (vpss_4tap_left + vpss_div2_left) * 2 * num_vpp_pipes_enc;
-	size_top = (vpss_4tap_top + vpss_div2_top) * 2;
-
-	return ALIGN(size_left + size_top + vpss_top_lb + vpss_left_lb, DMA_ALIGNMENT);
-}
 
 static inline
 u32 size_top_line_buf_first_stg_sao(u32 frame_width_coded)
@@ -975,8 +977,8 @@ static u32 iris_vpu_enc_non_comv_size(struct iris_inst *inst)
 }
 
 static inline
-u32 hfi_buffer_line_enc_base(u32 frame_width, u32 frame_height, bool is_ten_bit,
-			     u32 num_vpp_pipes_enc, u32 lcu_size, u32 standard)
+u32 hfi_buffer_line_enc(u32 frame_width, u32 frame_height, bool is_ten_bit,
+			u32 num_vpp_pipes_enc, u32 lcu_size, u32 standard)
 {
 	u32 width_in_lcus = ((frame_width) + (lcu_size) - 1) / (lcu_size);
 	u32 height_in_lcus = ((frame_height) + (lcu_size) - 1) / (lcu_size);
@@ -1016,36 +1018,8 @@ u32 hfi_buffer_line_enc_base(u32 frame_width, u32 frame_height, bool is_ten_bit,
 		line_buff_recon_pix_size +
 		size_left_linebuff_ctrl_fe(frame_height_coded, num_vpp_pipes_enc) +
 		size_line_buf_sde(frame_width_coded) +
+		size_vpss_line_buf(num_vpp_pipes_enc, frame_height_coded, frame_width_coded) +
 		size_top_line_buf_first_stg_sao(frame_width_coded);
-}
-
-static inline
-u32 hfi_buffer_line_enc(u32 frame_width, u32 frame_height, bool is_ten_bit,
-			u32 num_vpp_pipes_enc, u32 lcu_size, u32 standard)
-{
-	u32 width_in_lcus = ((frame_width) + (lcu_size) - 1) / (lcu_size);
-	u32 height_in_lcus = ((frame_height) + (lcu_size) - 1) / (lcu_size);
-	u32 frame_height_coded = height_in_lcus * (lcu_size);
-	u32 frame_width_coded = width_in_lcus * (lcu_size);
-
-	return hfi_buffer_line_enc_base(frame_width, frame_height, is_ten_bit,
-					num_vpp_pipes_enc, lcu_size, standard) +
-		size_vpss_line_buf(num_vpp_pipes_enc, frame_height_coded, frame_width_coded);
-}
-
-static inline
-u32 hfi_buffer_line_enc_vpu33(u32 frame_width, u32 frame_height, bool is_ten_bit,
-			      u32 num_vpp_pipes_enc, u32 lcu_size, u32 standard)
-{
-	u32 width_in_lcus = ((frame_width) + (lcu_size) - 1) / (lcu_size);
-	u32 height_in_lcus = ((frame_height) + (lcu_size) - 1) / (lcu_size);
-	u32 frame_height_coded = height_in_lcus * (lcu_size);
-	u32 frame_width_coded = width_in_lcus * (lcu_size);
-
-	return hfi_buffer_line_enc_base(frame_width, frame_height, is_ten_bit,
-					num_vpp_pipes_enc, lcu_size, standard) +
-		size_vpss_line_buf_vpu33(num_vpp_pipes_enc, frame_height_coded,
-					 frame_width_coded);
 }
 
 static u32 iris_vpu_enc_line_size(struct iris_inst *inst)
@@ -1064,24 +1038,6 @@ static u32 iris_vpu_enc_line_size(struct iris_inst *inst)
 
 	return hfi_buffer_line_enc(width, height, 0, num_vpp_pipes,
 				   lcu_size, HFI_CODEC_ENCODE_AVC);
-}
-
-static u32 iris_vpu33_enc_line_size(struct iris_inst *inst)
-{
-	u32 num_vpp_pipes = inst->core->iris_platform_data->num_vpp_pipe;
-	struct v4l2_format *f = inst->fmt_dst;
-	u32 height = f->fmt.pix_mp.height;
-	u32 width = f->fmt.pix_mp.width;
-	u32 lcu_size = 16;
-
-	if (inst->codec == V4L2_PIX_FMT_HEVC) {
-		lcu_size = 32;
-		return hfi_buffer_line_enc_vpu33(width, height, 0, num_vpp_pipes,
-						 lcu_size, HFI_CODEC_ENCODE_HEVC);
-	}
-
-	return hfi_buffer_line_enc_vpu33(width, height, 0, num_vpp_pipes,
-					 lcu_size, HFI_CODEC_ENCODE_AVC);
 }
 
 static inline
@@ -1414,7 +1370,9 @@ static int output_min_count(struct iris_inst *inst)
 
 	/* fw_min_count > 0 indicates reconfig event has already arrived */
 	if (inst->fw_min_count) {
-		if (iris_split_mode_enabled(inst) && inst->codec == V4L2_PIX_FMT_VP9)
+		/* Legacy VPU5 requires its reported minimum on both streams. */
+		if (!inst->core->iris_platform_data->legacy_vpu5 &&
+		    iris_split_mode_enabled(inst) && inst->codec == V4L2_PIX_FMT_VP9)
 			return min_t(u32, 4, inst->fw_min_count);
 		else
 			return inst->fw_min_count;
@@ -1431,7 +1389,7 @@ struct iris_vpu_buf_type_handle {
 	u32 (*handle)(struct iris_inst *inst);
 };
 
-u32 iris_vpu_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
+int iris_vpu_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
 {
 	const struct iris_vpu_buf_type_handle *buf_type_handle_arr = NULL;
 	u32 size = 0, buf_type_handle_size = 0, i;
@@ -1475,34 +1433,6 @@ u32 iris_vpu_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
 	return size;
 }
 
-u32 iris_vpu33_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
-{
-	u32 size = 0, i;
-
-	static const struct iris_vpu_buf_type_handle enc_internal_buf_type_handle[] = {
-		{BUF_BIN,         iris_vpu_enc_bin_size         },
-		{BUF_COMV,        iris_vpu_enc_comv_size        },
-		{BUF_NON_COMV,    iris_vpu_enc_non_comv_size    },
-		{BUF_LINE,        iris_vpu33_enc_line_size      },
-		{BUF_ARP,         iris_vpu_enc_arp_size         },
-		{BUF_VPSS,        iris_vpu_enc_vpss_size        },
-		{BUF_SCRATCH_1,   iris_vpu_enc_scratch1_size    },
-		{BUF_SCRATCH_2,   iris_vpu_enc_scratch2_size    },
-	};
-
-	if (inst->domain == DECODER)
-		return iris_vpu_buf_size(inst, buffer_type);
-
-	for (i = 0; i < ARRAY_SIZE(enc_internal_buf_type_handle); i++) {
-		if (enc_internal_buf_type_handle[i].type == buffer_type) {
-			size = enc_internal_buf_type_handle[i].handle(inst);
-			break;
-		}
-	}
-
-	return size;
-}
-
 static u32 internal_buffer_count(struct iris_inst *inst,
 				 enum iris_buffer_type buffer_type)
 {
@@ -1519,6 +1449,12 @@ static u32 internal_buffer_count(struct iris_inst *inst,
 static inline int iris_vpu_dpb_count(struct iris_inst *inst)
 {
 	if (iris_split_mode_enabled(inst)) {
+		/* Before sequence discovery, match the conservative OUTPUT count
+		 * sent to HFI. CAPTURE may start before firmware reports its DPB
+		 * minimum; the linear OUTPUT2 count is independent of this pool.
+		 */
+		if (!inst->fw_min_count && inst->core->iris_platform_data->legacy_vpu5)
+			return VIDEO_MAX_FRAME;
 		return inst->fw_min_count ?
 			inst->fw_min_count : inst->buffers[BUF_OUTPUT].min_count;
 	}

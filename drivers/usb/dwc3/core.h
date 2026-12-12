@@ -1005,6 +1005,8 @@ struct dwc3_scratchpad_array {
  * @pre_run_stop: Notify run stop enable/disable information to glue
  */
 struct dwc3_glue_ops {
+	int	(*prepare_gadget)(struct dwc3 *dwc);
+	void	(*unprepare_gadget)(struct dwc3 *dwc);
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
 };
@@ -1067,7 +1069,9 @@ struct dwc3_glue_ops {
  * @role_sw: usb_role_switch handle
  * @role_switch_default_mode: default operation mode of controller while
  *			usb role is USB_ROLE_NONE.
- * @usb_psy: pointer to power supply interface.
+ * @usb_psy: power supply acquired at probe for a fixed USB controller.
+ * @usb_psy_name: role-switch power supply to resolve at runtime.
+ * @vbus_draw_deadline: last jiffy for retrying a missing supplier.
  * @vbus_draw_work: Work to set the vbus drawing limit
  * @current_limit: How much current to draw from vbus, in milliAmperes.
  * @usb2_phy: pointer to USB2 PHY
@@ -1229,6 +1233,7 @@ struct dwc3 {
 	struct usb_gadget_driver *gadget_driver;
 
 	const struct dwc3_glue_ops	*glue_ops;
+	bool				gadget_vbus;
 
 	struct clk		*bus_clk;
 	struct clk		*ref_clk;
@@ -1265,7 +1270,9 @@ struct dwc3 {
 	enum usb_dr_mode	role_switch_default_mode;
 
 	struct power_supply	*usb_psy;
-	struct work_struct	vbus_draw_work;
+	const char		*usb_psy_name;
+	unsigned long		vbus_draw_deadline;
+	struct delayed_work	vbus_draw_work;
 	unsigned int		current_limit;
 
 	u32			fladj;

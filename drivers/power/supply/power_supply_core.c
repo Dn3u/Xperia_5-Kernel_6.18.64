@@ -1638,6 +1638,12 @@ __power_supply_register(struct device *parent,
 	init_rwsem(&psy->extensions_sem);
 	INIT_LIST_HEAD(&psy->extensions);
 
+	if (desc->init) {
+		rc = desc->init(psy);
+		if (rc)
+			goto device_add_failed;
+	}
+
 	rc = device_add(dev);
 	if (rc)
 		goto device_add_failed;

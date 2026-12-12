@@ -5,10 +5,13 @@
  */
 
 #include <linux/bits.h>
+#include <linux/extcon-provider.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
@@ -31,6 +34,7 @@
 #define FSA4480_DELAY_L_SENSE	0x0f
 #define FSA4480_DELAY_L_AGND	0x10
 #define FSA4480_FUNCTION_ENABLE	0x12
+#define FSA4480_AUDIO_JACK_STATUS	0x17
 #define FSA4480_RESET		0x1e
 #define FSA4480_MAX_REGISTER	0x1f
 
@@ -48,6 +52,8 @@
 #define FSA4480_SEL_AGND	BIT(0)
 
 #define FSA4480_ENABLE_AUTO_JACK_DETECT	BIT(0)
+#define FSA4480_JACK_ABSENT		BIT(0)
+#define FSA4480_JACK_POLES		GENMASK(3, 1)
 
 struct fsa4480 {
 	struct i2c_client *client;
@@ -59,6 +65,8 @@ struct fsa4480 {
 	struct typec_mux_dev *mux;
 
 	struct regmap *regmap;
+	struct gpio_descs *audio_gpios;
+	struct extcon_dev *audio_extcon;
 
 	enum typec_orientation orientation;
 	unsigned long mode;
@@ -66,6 +74,11 @@ struct fsa4480 {
 
 	u8 cur_enable;
 	bool swap_sbu_lanes;
+};
+
+static const unsigned int fsa4480_audio_cables[] = {
+	EXTCON_JACK_HEADPHONE,
+	EXTCON_NONE,
 };
 
 static const struct regmap_config fsa4480_regmap_config = {
@@ -76,11 +89,45 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.disable_locking = true,
 };
 
+static int fsa4480_detect_audio_ground(struct fsa4480 *fsa, u8 select, u8 enable)
+{
+	unsigned int function, jack;
+	int ret;
+
+	/* Allow the FSA to select MIC and AGND before notifying the codec. */
+	ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+			   FSA4480_ENABLE_AUTO_JACK_DETECT);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+				       function, !(function & FSA4480_ENABLE_AUTO_JACK_DETECT),
+				       1000, 100000);
+	if (!ret)
+		ret = regmap_read(fsa->regmap, FSA4480_AUDIO_JACK_STATUS, &jack);
+	if (!ret && !(jack & FSA4480_JACK_ABSENT) && (jack & FSA4480_JACK_POLES))
+		return 0;
+
+	/* Restore the original routing if autonomous detection is inconclusive. */
+	ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE, 0);
+	if (ret)
+		return ret;
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
+	if (ret)
+		return ret;
+	usleep_range(50, 100);
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, select);
+	if (ret)
+		return ret;
+	return regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+}
+
 static int fsa4480_set(struct fsa4480 *fsa)
 {
 	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
 	u8 enable = FSA4480_ENABLE_DEVICE;
 	u8 sel = 0;
+	int ret;
 
 	if (fsa->swap_sbu_lanes)
 		reverse = !reverse;
@@ -93,16 +140,9 @@ static int fsa4480_set(struct fsa4480 *fsa)
 		sel = FSA4480_SEL_USB;
 	} else if (fsa->svid) {
 		switch (fsa->mode) {
-		/* DP Only */
 		case TYPEC_DP_STATE_C:
-		case TYPEC_DP_STATE_E:
-			enable |= FSA4480_ENABLE_SBU;
-			if (reverse)
-				sel = FSA4480_SEL_SBU_REVERSE;
-			break;
-
-		/* DP + USB */
 		case TYPEC_DP_STATE_D:
+		case TYPEC_DP_STATE_E:
 		case TYPEC_DP_STATE_F:
 			enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_SBU;
 			sel = FSA4480_SEL_USB;
@@ -114,8 +154,17 @@ static int fsa4480_set(struct fsa4480 *fsa)
 			return -EOPNOTSUPP;
 		}
 	} else if (fsa->mode == TYPEC_MODE_AUDIO) {
-		/* Audio Accessory Mode, setup to auto Jack Detection */
 		enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_AGND;
+		if (fsa->audio_extcon) {
+			/* Keep the live audio routing until the accessory detaches. */
+			if (fsa->cur_enable & FSA4480_ENABLE_AGND)
+				return 0;
+
+			/* Bahamut starts with the codec wired to MIC and Sense. */
+			enable |= FSA4480_ENABLE_MIC | FSA4480_ENABLE_SENSE;
+			if (reverse)
+				sel |= FSA4480_SEL_MIC | FSA4480_SEL_AGND | FSA4480_SEL_SENSE;
+		}
 	} else
 		return -EOPNOTSUPP;
 
@@ -128,21 +177,57 @@ static int fsa4480_set(struct fsa4480 *fsa)
 		usleep_range(35, 1000);
 	}
 
-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	if (fsa->audio_extcon && (enable & FSA4480_ENABLE_AGND)) {
+		ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE, 0);
+		if (ret)
+			return ret;
+		ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+				   FSA4480_ENABLE_DEVICE);
+		if (ret)
+			return ret;
+		usleep_range(50, 100);
+	}
 
-	/* Start AUDIO JACK DETECTION to setup MIC, AGND & Sense muxes */
-	if (enable & FSA4480_ENABLE_AGND)
-		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
-			     FSA4480_ENABLE_AUTO_JACK_DETECT);
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+	if (ret)
+		return ret;
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
+	if (ret)
+		return ret;
+
+	/* Preserve automatic routing on boards without the Bahamut wiring. */
+	if ((enable & FSA4480_ENABLE_AGND) && !fsa->audio_extcon) {
+		ret = regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
+				   FSA4480_ENABLE_AUTO_JACK_DETECT);
+		if (ret)
+			return ret;
+	}
 
 	if (enable & FSA4480_ENABLE_SBU) {
 		/* 15us to allow the SBU switch to turn on again */
 		usleep_range(15, 1000);
 	}
 
-	fsa->cur_enable = enable;
+	if (fsa->audio_extcon) {
+		bool audio = fsa->mode == TYPEC_MODE_AUDIO;
+		unsigned long levels = audio ? GENMASK(1, 0) : 0;
 
+		ret = gpiod_multi_set_value_cansleep(fsa->audio_gpios, &levels);
+		if (ret)
+			return ret;
+
+		if (audio) {
+			ret = fsa4480_detect_audio_ground(fsa, sel, enable);
+			if (ret)
+				return ret;
+		}
+
+		ret = extcon_set_state_sync(fsa->audio_extcon, EXTCON_JACK_HEADPHONE, audio);
+		if (ret)
+			return ret;
+	}
+
+	fsa->cur_enable = enable;
 	return 0;
 }
 
@@ -304,6 +389,23 @@ static int fsa4480_probe(struct i2c_client *client)
 	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
 	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
 	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+
+	if (device_property_present(dev, "audio-enable-gpios")) {
+		fsa->audio_gpios = devm_gpiod_get_array(dev, "audio-enable", GPIOD_OUT_LOW);
+		if (IS_ERR(fsa->audio_gpios))
+			return dev_err_probe(dev, PTR_ERR(fsa->audio_gpios),
+					     "Could not request analog path GPIOs\n");
+		if (fsa->audio_gpios->ndescs != 2)
+			return -EINVAL;
+
+		fsa->audio_extcon = devm_extcon_dev_allocate(dev, fsa4480_audio_cables);
+		if (IS_ERR(fsa->audio_extcon))
+			return PTR_ERR(fsa->audio_extcon);
+
+		ret = devm_extcon_dev_register(dev, fsa->audio_extcon);
+		if (ret)
+			return ret;
+	}
 
 	sw_desc.drvdata = fsa;
 	sw_desc.fwnode = dev_fwnode(dev);

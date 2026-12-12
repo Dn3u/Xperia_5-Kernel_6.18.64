@@ -11,6 +11,7 @@
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -262,6 +263,8 @@ struct fastrpc_channel_ctx {
 	int sesscount;
 	int vmcount;
 	struct qcom_scm_vmperm vmperms[FASTRPC_MAX_VMIDS];
+	struct resource sdsp_pool;
+	struct device *sdsp_dma_dev;
 	struct rpmsg_device *rpdev;
 	struct fastrpc_session_ctx session[FASTRPC_MAX_SESSIONS];
 	spinlock_t lock;
@@ -467,6 +470,10 @@ static void fastrpc_channel_ctx_free(struct kref *ref)
 
 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
 
+	if (cctx->sdsp_dma_dev) {
+		of_reserved_mem_device_release(cctx->sdsp_dma_dev);
+		put_device(cctx->sdsp_dma_dev);
+	}
 	idr_destroy(&cctx->ctx_idr);
 	kfree(cctx);
 }
@@ -1006,6 +1013,8 @@ static struct fastrpc_phy_page *fastrpc_phy_page_start(struct fastrpc_invoke_buf
 static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 {
 	struct device *dev = ctx->fl->sctx->dev;
+	struct fastrpc_channel_ctx *cctx = ctx->cctx;
+	bool sensors_pool = cctx->sdsp_dma_dev && ctx->fl->pd == SENSORS_PD;
 	union fastrpc_remote_arg *rpra;
 	struct fastrpc_invoke_buf *list;
 	struct fastrpc_phy_page *pages;
@@ -1025,12 +1034,25 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 	ctx->msg_sz = pkt_size;
 
-	if (ctx->fl->sctx->sid)
+	/* This sensors PD uses the shared pool's DMA address directly. */
+	if (sensors_pool)
+		err = __fastrpc_buf_alloc(ctx->fl, cctx->sdsp_dma_dev, pkt_size, &ctx->buf);
+	else if (ctx->fl->sctx->sid)
 		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	else
 		err = fastrpc_remote_heap_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	if (err)
 		return err;
+
+	if (sensors_pool) {
+		dma_addr_t addr = ctx->buf->dma_addr;
+
+		if (addr < cctx->sdsp_pool.start || addr > cctx->sdsp_pool.end ||
+		    ctx->buf->size - 1 > cctx->sdsp_pool.end - addr) {
+			dev_err_ratelimited(dev, "SDSP invoke buffer outside shared pool\n");
+			return -ERANGE;
+		}
+	}
 
 	memset(ctx->buf->virt, 0, pkt_size);
 	rpra = ctx->buf->virt;
@@ -1201,6 +1223,10 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+	if (cctx->domain_id == SDSP_DOMAIN_ID && fl->pd == SENSORS_PD)
+		dev_info_ratelimited(sctx->dev,
+				    "x5-sdsp: invoke handle=%u addr=%#llx size=%llu\n",
+				    handle, msg->addr, msg->size);
 	fastrpc_context_get(ctx);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
@@ -2322,13 +2348,48 @@ static int fastrpc_get_domain_id(const char *domain)
 	return -EINVAL;
 }
 
+static DEFINE_MUTEX(fastrpc_x5_pool_lock);
+static struct resource fastrpc_x5_pool;
+static u64 fastrpc_x5_pool_owners;
+
+static int fastrpc_x5_assign_pool(struct device *dev, struct fastrpc_channel_ctx *cctx,
+				 const struct resource *res)
+{
+	u64 owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	int ret = 0;
+
+	/* This fixed-lifetime pool never returns to the page allocator. */
+	mutex_lock(&fastrpc_x5_pool_lock);
+	if (fastrpc_x5_pool_owners) {
+		if (fastrpc_x5_pool.start != res->start || fastrpc_x5_pool.end != res->end) {
+			ret = -EINVAL;
+			goto out;
+		}
+		dev_info(dev, "x5-sdsp: reused boot grant %pR VM mask=%#llx\n",
+			 res, fastrpc_x5_pool_owners);
+	} else {
+		ret = qcom_scm_assign_mem(res->start, resource_size(res), &owners,
+					  cctx->vmperms, cctx->vmcount);
+		if (ret)
+			goto out;
+		fastrpc_x5_pool = *res;
+		fastrpc_x5_pool_owners = owners;
+		dev_info(dev, "x5-sdsp: established boot grant %pR VM mask=%#llx\n", res, owners);
+	}
+	cctx->sdsp_pool = *res;
+	cctx->sdsp_dma_dev = get_device(dev);
+out:
+	mutex_unlock(&fastrpc_x5_pool_lock);
+	return ret;
+}
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
 	struct fastrpc_channel_ctx *data;
 	int i, err, domain_id = -1, vmcount;
 	const char *domain;
-	bool secure_dsp;
+	bool secure_dsp, x5_sensor_pool;
 	unsigned int vmids[FASTRPC_MAX_VMIDS];
 
 	err = of_property_read_string(rdev->of_node, "label", &domain);
@@ -2344,8 +2405,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		return -EINVAL;
 	}
 
-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
+	x5_sensor_pool = domain_id == SDSP_DOMAIN_ID &&
+			 of_machine_is_compatible("sony,bahamut-generic");
 
 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
@@ -2366,20 +2427,40 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		}
 	}
 
+	if (x5_sensor_pool) {
+		struct device_node *pool;
+		bool dedicated;
+
+		pool = of_parse_phandle(rdev->of_node, "memory-region", 0);
+		dedicated = pool && of_property_read_bool(pool, "no-map") &&
+			    !of_property_read_bool(pool, "reusable");
+		of_node_put(pool);
+		if (!dedicated || !vmcount) {
+			err = -EINVAL;
+			goto err_free_data;
+		}
+	}
+	err = of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0);
+	if (err) {
+		if (x5_sensor_pool)
+			goto err_free_data;
+		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
+	}
+
 	if (domain_id == SDSP_DOMAIN_ID) {
 		struct resource res;
-		u64 src_perms;
+		u64 src_perms = BIT_ULL(QCOM_SCM_VMID_HLOS);
 
 		err = of_reserved_mem_region_to_resource(rdev->of_node, 0, &res);
-		if (!err) {
-			src_perms = BIT(QCOM_SCM_VMID_HLOS);
-
+		if (!err && x5_sensor_pool)
+			err = fastrpc_x5_assign_pool(rdev, data, &res);
+		else if (!err)
 			err = qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
-				    data->vmperms, data->vmcount);
-			if (err)
-				goto err_free_data;
-		}
-
+						  data->vmperms, data->vmcount);
+		else if (!x5_sensor_pool)
+			err = 0;
+		if (err)
+			goto err_release_pool;
 	}
 
 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
@@ -2393,7 +2474,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		data->unsigned_support = false;
 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
 		if (err)
-			goto err_free_data;
+			goto err_release_pool;
 		break;
 	case CDSP_DOMAIN_ID:
 	case GDSP_DOMAIN_ID:
@@ -2401,7 +2482,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
 		err = fastrpc_device_register(rdev, data, true, domain);
 		if (err)
-			goto err_free_data;
+			goto err_release_pool;
 
 		err = fastrpc_device_register(rdev, data, false, domain);
 		if (err)
@@ -2409,7 +2490,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		break;
 	default:
 		err = -EINVAL;
-		goto err_free_data;
+		goto err_release_pool;
 	}
 
 	kref_init(&data->refcount);
@@ -2436,6 +2517,9 @@ err_deregister_fdev:
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
 
+err_release_pool:
+	of_reserved_mem_device_release(rdev);
+	put_device(data->sdsp_dma_dev);
 err_free_data:
 	kfree(data);
 	return err;

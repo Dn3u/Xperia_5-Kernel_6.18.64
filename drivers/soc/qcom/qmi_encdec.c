@@ -496,8 +496,8 @@ static int qmi_decode_struct_elem(const struct qmi_elem_info *ei_array,
 		decoded_bytes += rc;
 	}
 
-	if ((dec_level <= 2 && decoded_bytes != tlv_len) ||
-	    (dec_level > 2 && (i < elem_len || decoded_bytes > tlv_len))) {
+	if (i < elem_len || (dec_level <= 2 && decoded_bytes != tlv_len) ||
+	    decoded_bytes > tlv_len) {
 		pr_err("%s: Fault in decoding: dl(%d), db(%d), tl(%d), i(%d), el(%d)\n",
 		       __func__, dec_level, decoded_bytes, tlv_len,
 		       i, elem_len);
@@ -632,11 +632,15 @@ static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 			return decoded_bytes;
 
 		if (dec_level == 1) {
+			if (in_buf_len - decoded_bytes < TLV_TYPE_SIZE + TLV_LEN_SIZE)
+				return -EINVAL;
 			tlv_pointer = buf_src;
 			QMI_ENCDEC_DECODE_TLV(&tlv_type,
 					      &tlv_len, tlv_pointer);
 			buf_src += (TLV_TYPE_SIZE + TLV_LEN_SIZE);
 			decoded_bytes += (TLV_TYPE_SIZE + TLV_LEN_SIZE);
+			if (tlv_len > in_buf_len - decoded_bytes)
+				return -EINVAL;
 			temp_ei = find_ei(ei_array, tlv_type);
 			if (!temp_ei && tlv_type < OPTIONAL_TLV_TYPE_START) {
 				pr_err("%s: Inval element info\n", __func__);
@@ -664,6 +668,8 @@ static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 		if (temp_ei->data_type == QMI_DATA_LEN) {
 			data_len_sz = temp_ei->elem_size == sizeof(u8) ?
 					sizeof(u8) : sizeof(u16);
+			if (data_len_sz > tlv_len)
+				return -EINVAL;
 			if (data_len_sz == sizeof(u8)) {
 				rc = qmi_decode_basic_elem(&val8, buf_src,
 							   1, data_len_sz);
@@ -698,6 +704,8 @@ static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 		case QMI_UNSIGNED_8_BYTE:
 		case QMI_SIGNED_2_BYTE_ENUM:
 		case QMI_SIGNED_4_BYTE_ENUM:
+			if (!temp_ei->elem_size || data_len_value > tlv_len / temp_ei->elem_size)
+				return -EINVAL;
 			rc = qmi_decode_basic_elem(buf_dst, buf_src,
 						   data_len_value,
 						   temp_ei->elem_size);
@@ -727,6 +735,8 @@ static int qmi_decode(const struct qmi_elem_info *ei_array, void *out_c_struct,
 		}
 		temp_ei = temp_ei + 1;
 	}
+	if (dec_level >= 2 && temp_ei->data_type != QMI_EOTI)
+		return -EINVAL;
 
 	return decoded_bytes;
 }

@@ -449,10 +449,31 @@ static void dpu_kms_disable_commit(struct msm_kms *kms)
 
 static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_state *state)
 {
+	struct drm_connector_state *old_conn, *new_conn;
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_crtc_state *old_crtc_state;
+	struct drm_connector *conn;
 	struct drm_crtc *crtc;
-	int i;
+	int i, ret;
+
+	if (to_dpu_kms(kms)->catalog == &dpu_sm8150_cfg) {
+		for_each_oldnew_connector_in_state(state, conn, old_conn, new_conn, i) {
+			if (conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+			    !new_conn->crtc)
+				continue;
+			if (old_conn->colorspace == new_conn->colorspace &&
+			    drm_connector_atomic_hdr_metadata_equal(old_conn, new_conn))
+				continue;
+
+			new_crtc_state = drm_atomic_get_crtc_state(state, new_conn->crtc);
+			if (IS_ERR(new_crtc_state))
+				return PTR_ERR(new_crtc_state);
+
+			ret = drm_atomic_add_affected_planes(state, new_conn->crtc);
+			if (ret)
+				return ret;
+		}
+	}
 
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
 		dpu_crtc_check_mode_changed(old_crtc_state, new_crtc_state);

@@ -6,6 +6,7 @@
 #include <linux/types.h>
 #include <media/v4l2-mem2mem.h>
 
+#include "iris_buffer.h"
 #include "iris_ctrls.h"
 #include "iris_hfi_gen1_defines.h"
 #include "iris_hfi_gen2_defines.h"
@@ -190,6 +191,41 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
 	}
 }
 
+static int iris_request_sync_frame(struct iris_inst *inst)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+
+	guard(mutex)(&inst->lock);
+
+	if (inst->state == IRIS_INST_ERROR)
+		return -EIO;
+
+	/* A new stream already starts with a key frame. */
+	if (inst->state != IRIS_INST_STREAMING)
+		return 0;
+	if (inst->sub_state & IRIS_INST_SUB_DRAIN || inst->streamoff_pending)
+		return -EBUSY;
+
+	return hfi_ops->session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME,
+					     HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+					     HFI_PAYLOAD_NONE, NULL, 0);
+}
+
+static int iris_set_frame_rc_ctrl(struct iris_inst *inst, s32 value)
+{
+	u32 size;
+
+	guard(mutex)(&inst->lock);
+
+	inst->fw_caps[FRAME_RC_ENABLE].flags |= CAP_FLAG_CLIENT_SET;
+	inst->fw_caps[FRAME_RC_ENABLE].value = value;
+	size = iris_get_buffer_size(inst, BUF_OUTPUT);
+	inst->fmt_dst->fmt.pix_mp.plane_fmt[0].sizeimage = size;
+	inst->buffers[BUF_OUTPUT].size = size;
+
+	return 0;
+}
+
 static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct iris_inst *inst = container_of(ctrl->handler, struct iris_inst, ctrl_handler);
@@ -197,15 +233,35 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct platform_inst_fw_cap *cap;
 	struct vb2_queue *q;
 
+	q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+	switch (ctrl->id) {
+	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+		return iris_request_sync_frame(inst);
+	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY:
+		if (inst->domain != DECODER || vb2_is_streaming(q))
+			return -EINVAL;
+		inst->display_delay = ctrl->val;
+		return 0;
+	case V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE:
+		if (inst->domain != DECODER || vb2_is_streaming(q))
+			return -EINVAL;
+		inst->display_delay_enable = ctrl->val;
+		return 0;
+	default:
+		break;
+	}
+
 	cap = &inst->fw_caps[0];
 	cap_id = iris_get_cap_id(ctrl->id);
 	if (!iris_valid_cap_id(cap_id))
 		return -EINVAL;
 
-	q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
 	if (vb2_is_streaming(q) &&
 	    (!(inst->fw_caps[cap_id].flags & CAP_FLAG_DYNAMIC_ALLOWED)))
 		return -EINVAL;
+
+	if (cap_id == FRAME_RC_ENABLE && inst->domain == ENCODER)
+		return iris_set_frame_rc_ctrl(inst, ctrl->val);
 
 	cap[cap_id].flags |= CAP_FLAG_CLIENT_SET;
 
@@ -219,14 +275,27 @@ static int iris_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+static int iris_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct iris_inst *inst = container_of(ctrl->handler, struct iris_inst, ctrl_handler);
+
+	if (ctrl == inst->h264_level_ctrl)
+		ctrl->val = inst->h264_stream_level;
+
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops iris_ctrl_ops = {
+	.g_volatile_ctrl = iris_op_g_volatile_ctrl,
 	.s_ctrl = iris_op_s_ctrl,
 };
 
 int iris_ctrls_init(struct iris_inst *inst)
 {
 	struct platform_inst_fw_cap *cap = &inst->fw_caps[0];
-	u32 num_ctrls = 0, ctrl_idx = 0, idx = 0;
+	bool legacy_encoder = inst->domain == ENCODER &&
+			      inst->core->iris_platform_data->legacy_vpu5;
+	u32 num_ctrls = 0, handler_ctrls, ctrl_idx = 0, idx = 0;
 	u32 v4l2_id;
 	int ret;
 
@@ -235,14 +304,25 @@ int iris_ctrls_init(struct iris_inst *inst)
 			num_ctrls++;
 	}
 
-	/* Adding 1 to num_ctrls to include
+	/* Add one read-only buffer-count control.  Legacy VPU5 decoders also
+	 * expose the two standard display-delay controls used to request
+	 * decode-order output from firmware.
+	 *
 	 * V4L2_CID_MIN_BUFFERS_FOR_CAPTURE for decoder and
 	 * V4L2_CID_MIN_BUFFERS_FOR_OUTPUT for encoder
 	 */
+	handler_ctrls = num_ctrls + 1 + (legacy_encoder ? 2 : 0);
+	if (inst->domain == DECODER &&
+	    inst->core->iris_platform_data->legacy_vpu5)
+		handler_ctrls += 2;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, num_ctrls + 1);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, handler_ctrls);
 	if (ret)
 		return ret;
+
+	/* Serialize encoder controls that alter CAPTURE size with queue ioctls. */
+	if (inst->domain == ENCODER)
+		inst->ctrl_handler.lock = &inst->ctx_q_lock;
 
 	for (idx = 1; idx < INST_FW_CAP_MAX; idx++) {
 		struct v4l2_ctrl *ctrl;
@@ -277,15 +357,41 @@ int iris_ctrls_init(struct iris_inst *inst)
 			goto error;
 		}
 
+		if (inst->domain == ENCODER && cap[idx].cap_id == FRAME_RC_ENABLE) {
+			ctrl->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+			inst->frame_rc_ctrl = ctrl;
+		}
+
+		if (legacy_encoder && cap[idx].cap_id == LEVEL_H264)
+			inst->h264_level_ctrl = ctrl;
+
 		ctrl_idx++;
 	}
 
 	if (inst->domain == DECODER) {
 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
 				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1, 4);
+
+		if (inst->core->iris_platform_data->legacy_vpu5) {
+			v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
+					  V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY,
+					  0, 16383, 1, 0);
+			v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
+					  V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE,
+					  0, 1, 1, 0);
+		}
 	} else {
 		v4l2_ctrl_new_std(&inst->ctrl_handler, NULL,
 				  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
+		if (legacy_encoder) {
+			v4l2_ctrl_new_std_menu(&inst->ctrl_handler, NULL,
+					       V4L2_CID_MPEG_VIDEO_VP8_PROFILE,
+					       V4L2_MPEG_VIDEO_VP8_PROFILE_0, 0,
+					       V4L2_MPEG_VIDEO_VP8_PROFILE_0);
+			v4l2_ctrl_new_std(&inst->ctrl_handler, &iris_ctrl_ops,
+					  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
+					  0, 0, 0, 0);
+		}
 	}
 
 	ret = inst->ctrl_handler.error;
@@ -299,9 +405,14 @@ error:
 	return ret;
 }
 
+static const enum platform_inst_fw_cap_type legacy_frame_qp_caps[] = {
+	I_FRAME_QP_H264, P_FRAME_QP_H264, B_FRAME_QP_H264,
+	I_FRAME_QP_HEVC, P_FRAME_QP_HEVC, B_FRAME_QP_HEVC,
+};
+
 void iris_session_init_caps(struct iris_core *core)
 {
-	const struct platform_inst_fw_cap *caps;
+	struct platform_inst_fw_cap *caps;
 	u32 i, num_cap, cap_id;
 
 	caps = core->iris_platform_data->inst_fw_caps_dec;
@@ -338,6 +449,25 @@ void iris_session_init_caps(struct iris_core *core)
 		core->inst_fw_caps_enc[cap_id].flags = caps[i].flags;
 		core->inst_fw_caps_enc[cap_id].hfi_id = caps[i].hfi_id;
 		core->inst_fw_caps_enc[cap_id].set = caps[i].set;
+	}
+
+	if (!core->iris_platform_data->legacy_vpu5)
+		return;
+
+	core->inst_fw_caps_enc[LEVEL_H264].max = V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+	core->inst_fw_caps_enc[LEVEL_H264].step_or_mask |= BIT(V4L2_MPEG_VIDEO_H264_LEVEL_5_2);
+
+	for (i = 0; i < ARRAY_SIZE(legacy_frame_qp_caps); i++) {
+		bool hevc = i >= ARRAY_SIZE(legacy_frame_qp_caps) / 2;
+
+		cap_id = legacy_frame_qp_caps[i];
+		core->inst_fw_caps_enc[cap_id] = (struct platform_inst_fw_cap) {
+			.cap_id = cap_id,
+			.max = hevc ? MAX_QP_HEVC : MAX_QP,
+			.step_or_mask = 1,
+			.value = DEFAULT_QP,
+			.hfi_id = HFI_PROPERTY_CONFIG_VENC_FRAME_QP,
+		};
 	}
 }
 
@@ -459,25 +589,133 @@ int iris_set_level(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id
 					     &hfi_value, sizeof(u32));
 }
 
+static int iris_legacy_h264_min_level(const struct iris_inst *inst)
+{
+	/* H.264 Annex A, Table A-1. MaxBR in kbit/s for Main or Baseline. */
+	static const struct {
+		u32 level;
+		u32 max_mbps;
+		u32 max_fs;
+		u32 max_br;
+	} limits[] = {
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_1_0, 1485, 99, 64 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_1B, 1485, 99, 128 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_1_1, 3000, 396, 192 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_1_2, 6000, 396, 384 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_1_3, 11880, 396, 768 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_2_0, 11880, 396, 2000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_2_1, 19800, 792, 4000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_2_2, 20250, 1620, 4000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_3_0, 40500, 1620, 10000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_3_1, 108000, 3600, 14000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_3_2, 216000, 5120, 20000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_4_0, 245760, 8192, 20000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_4_1, 245760, 8192, 50000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_4_2, 522240, 8704, 50000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_5_0, 589824, 22080, 135000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 983040, 36864, 240000 },
+		{ V4L2_MPEG_VIDEO_H264_LEVEL_5_2, 2073600, 36864, 240000 },
+	};
+	const struct v4l2_pix_format_mplane *fmt = &inst->fmt_dst->fmt.pix_mp;
+	const struct v4l2_fract *interval = &inst->coded_interval;
+	u32 width = DIV_ROUND_UP(fmt->width, 16);
+	u32 height = DIV_ROUND_UP(fmt->height, 16);
+	u32 profile = inst->fw_caps[PROFILE_H264].value;
+	u32 bitrate = inst->fw_caps[BITRATE].value;
+	u32 factor = 1000;
+	unsigned int i;
+
+	if (profile == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
+	    profile == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
+		factor = 1250;
+
+	for (i = 0; i < ARRAY_SIZE(limits); i++) {
+		if (width * height > limits[i].max_fs ||
+		    width * width > 8 * limits[i].max_fs ||
+		    height * height > 8 * limits[i].max_fs ||
+		    (u64)width * height * interval->denominator >
+		    (u64)limits[i].max_mbps * interval->numerator ||
+		    bitrate > limits[i].max_br * factor)
+			continue;
+
+		return limits[i].level;
+	}
+
+	return -ERANGE;
+}
+
 int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 	struct hfi_profile_level pl;
 
+	if (inst->codec == V4L2_PIX_FMT_VP8)
+		return 0;
+
 	if (inst->codec == V4L2_PIX_FMT_H264) {
-		pl.profile = inst->fw_caps[PROFILE_H264].value;
-		pl.level = inst->fw_caps[LEVEL_H264].value;
+		switch (inst->fw_caps[PROFILE_H264].value) {
+		case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
+			pl.profile = BIT(0);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
+			pl.profile = BIT(1);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_HIGH:
+			pl.profile = BIT(2);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH:
+			pl.profile = BIT(3);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH:
+			pl.profile = BIT(4);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
+			pl.profile = BIT(5);
+			break;
+		case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH:
+			pl.profile = BIT(6);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		if (inst->domain == ENCODER && inst->core->iris_platform_data->legacy_vpu5) {
+			int min_level = iris_legacy_h264_min_level(inst);
+
+			if (min_level < 0)
+				return min_level;
+
+			inst->h264_stream_level = max_t(u32,
+						       inst->fw_caps[LEVEL_H264].value,
+						       min_level);
+			pl.level = BIT(inst->h264_stream_level);
+		} else {
+			pl.level = BIT(inst->fw_caps[LEVEL_H264].value);
+		}
 	} else {
-		pl.profile = inst->fw_caps[PROFILE_HEVC].value;
-		pl.level = inst->fw_caps[LEVEL_HEVC].value;
+		switch (inst->fw_caps[PROFILE_HEVC].value) {
+		case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN:
+			pl.profile = BIT(0);
+			break;
+		case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10:
+			pl.profile = BIT(1);
+			break;
+		case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE:
+			pl.profile = BIT(2);
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		pl.level = BIT(inst->fw_caps[LEVEL_HEVC].value);
 	}
 
 	return hfi_ops->session_set_property(inst, hfi_id,
 					     HFI_HOST_FLAGS_NONE,
 					     iris_get_port_info(inst, cap_id),
 					     HFI_PAYLOAD_U32_ENUM,
-					     &pl, sizeof(u32));
+					     &pl, sizeof(pl));
 }
 
 int iris_set_header_mode_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
@@ -486,6 +724,9 @@ int iris_set_header_mode_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_
 	u32 header_mode = inst->fw_caps[cap_id].value;
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 	u32 hfi_val;
+
+	if (inst->codec == V4L2_PIX_FMT_VP8)
+		return 0;
 
 	if (header_mode == V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE)
 		hfi_val = 0;
@@ -544,6 +785,23 @@ int iris_set_bitrate(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_
 				     iris_get_port_info(inst, cap_id),
 				     HFI_PAYLOAD_U32,
 				     &bitrate, sizeof(u32));
+}
+
+int iris_set_gop_size_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
+	u32 gop_size = inst->fw_caps[cap_id].value;
+	struct hfi_intra_period period = {
+		.pframes = gop_size ? gop_size - 1 : 0,
+		.bframes = 0,
+	};
+
+	return hfi_ops->session_set_property(inst, hfi_id,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_U32,
+					     &period, sizeof(period));
 }
 
 int iris_set_peak_bitrate(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
@@ -809,14 +1067,20 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 	struct vb2_queue *q;
 	u32 hfi_val;
+	bool legacy = inst->core->iris_platform_data->legacy_vpu5;
+	bool rc_off = inst->hfi_rc_type == (legacy ? HFI_RATE_CONTROL_OFF : HFI_RC_OFF);
+	struct hfi_quantization_v2 qp = { .layer_id = 0xff };
+
+	if (inst->codec == V4L2_PIX_FMT_VP8)
+		return 0;
 
 	q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	if (vb2_is_streaming(q)) {
-		if (inst->hfi_rc_type != HFI_RC_OFF)
+		if (!rc_off)
 			return 0;
 	}
 
-	if (inst->hfi_rc_type == HFI_RC_OFF) {
+	if (rc_off) {
 		i_qp_enable = 1;
 		p_qp_enable = 1;
 		b_qp_enable = 1;
@@ -852,6 +1116,14 @@ int iris_set_frame_qp(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 		b_frame_qp = inst->fw_caps[B_FRAME_QP_HEVC].value;
 	}
 
+	if (legacy) {
+		qp.qp_packed = i_frame_qp | p_frame_qp << 8 | b_frame_qp << 16;
+		qp.enable = client_qp_enable;
+		return hfi_ops->session_set_property(inst, hfi_id,
+						     HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+						     HFI_PAYLOAD_32_PACKED, &qp, sizeof(qp));
+	}
+
 	hfi_val = i_frame_qp | p_frame_qp << 8 | b_frame_qp << 16 |
 		client_qp_enable << 24;
 
@@ -868,6 +1140,9 @@ int iris_set_qp_range(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 	struct hfi_quantization_range_v2 range;
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 
+	if (inst->codec == V4L2_PIX_FMT_VP8)
+		return 0;
+
 	if (inst->codec == V4L2_PIX_FMT_HEVC) {
 		range.min_qp.qp_packed = inst->fw_caps[MIN_FRAME_QP_HEVC].value;
 		range.max_qp.qp_packed = inst->fw_caps[MAX_FRAME_QP_HEVC].value;
@@ -883,18 +1158,133 @@ int iris_set_qp_range(struct iris_inst *inst, enum platform_inst_fw_cap_type cap
 				     &range, sizeof(range));
 }
 
+static int iris_set_legacy_encoder_cbr(struct iris_inst *inst)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+	const struct v4l2_pix_format_mplane *fmt = &inst->fmt_dst->fmt.pix_mp;
+	u32 mbps = NUM_MBS_PER_FRAME(fmt->height, fmt->width) * inst->frame_rate;
+	u32 vbv_size = mbps <= NUM_MBS_PER_FRAME(720, 1280) * 30 ? 500 : 1000;
+	u32 enable = 1;
+	int ret;
+
+	if (inst->hfi_rc_type != HFI_RATE_CONTROL_CBR_CFR &&
+	    inst->hfi_rc_type != HFI_RATE_CONTROL_CBR_VFR)
+		return 0;
+
+	ret = hfi_ops->session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_VBV_HRD_BUF_SIZE,
+					    HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+					    HFI_PAYLOAD_U32, &vbv_size, sizeof(vbv_size));
+	if (ret)
+		return ret;
+
+	ret = hfi_ops->session_set_property(inst, HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE,
+					    HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+					    HFI_PAYLOAD_U32, &enable, sizeof(enable));
+	return ret;
+}
+
+static int iris_set_legacy_encoder_work_route(struct iris_inst *inst)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+	const struct v4l2_pix_format_mplane *fmt = &inst->fmt_dst->fmt.pix_mp;
+	u32 mbps = NUM_MBS_PER_FRAME(fmt->height, fmt->width) * inst->frame_rate;
+	u32 route = PIPE_2;
+
+	/* Legacy Venus uses a single pipe for CBR up to 720p30. */
+	if ((inst->hfi_rc_type == HFI_RATE_CONTROL_CBR_CFR ||
+	     inst->hfi_rc_type == HFI_RATE_CONTROL_CBR_VFR) &&
+	    mbps <= NUM_MBS_PER_FRAME(720, 1280) * 30)
+		route = PIPE_1;
+
+	return hfi_ops->session_set_property(inst, HFI_PROPERTY_PARAM_WORK_ROUTE,
+					     HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+					     HFI_PAYLOAD_U32, &route, sizeof(route));
+}
+
 int iris_set_properties(struct iris_inst *inst, u32 plane)
 {
 	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
 	struct platform_inst_fw_cap *cap;
+	bool set_rate_mode_first = inst->domain == ENCODER &&
+				   inst->core->iris_platform_data->legacy_vpu5;
+	bool legacy_h264 = set_rate_mode_first && inst->codec == V4L2_PIX_FMT_H264;
 	int ret;
 	u32 i;
+
+	if (legacy_h264 && V4L2_TYPE_IS_OUTPUT(plane)) {
+		u32 profile = inst->fw_caps[PROFILE_H264].value;
+		u32 entropy = inst->fw_caps[ENTROPY_MODE].value;
+
+		if ((profile == V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE ||
+		     profile == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) &&
+		    entropy == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
+			return -EINVAL;
+
+		/* VPU5 selects the encoding tools during frame configuration. */
+		ret = iris_set_entropy_mode_gen1(inst, ENTROPY_MODE);
+		if (ret)
+			return ret;
+		ret = iris_set_profile_level_gen1(inst, PROFILE_H264);
+		if (ret)
+			return ret;
+	}
 
 	ret = hfi_ops->session_set_config_params(inst, plane);
 	if (ret)
 		return ret;
 
+	if (set_rate_mode_first && inst->codec == V4L2_PIX_FMT_VP8 &&
+	    V4L2_TYPE_IS_OUTPUT(plane)) {
+		struct hfi_profile_level profile = { .profile = HFI_VPX_PROFILE_VERSION_0 };
+
+		ret = hfi_ops->session_set_property(inst, HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
+						    HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+						    HFI_PAYLOAD_U32, &profile, sizeof(profile));
+		if (ret)
+			return ret;
+	}
+
+	/* Set the rate-control mode before its target rate on legacy Venus. */
+	cap = &inst->fw_caps[BITRATE_MODE];
+	if (set_rate_mode_first && !inst->vpu5_rate_mode_before_query && cap->set) {
+		ret = cap->set(inst, BITRATE_MODE);
+		if (ret)
+			return ret;
+	}
+
+	if (set_rate_mode_first && V4L2_TYPE_IS_OUTPUT(plane)) {
+		if (inst->hfi_rc_type != HFI_RATE_CONTROL_OFF) {
+			u32 enable = 1;
+
+			ret = hfi_ops->session_set_property(inst,
+					HFI_PROPERTY_PARAM_VENC_BITRATE_SAVINGS,
+					HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+					HFI_PAYLOAD_U32, &enable, sizeof(enable));
+			if (ret)
+				return ret;
+		}
+
+		ret = iris_set_legacy_encoder_cbr(inst);
+		if (ret)
+			return ret;
+		ret = iris_set_legacy_encoder_work_route(inst);
+		if (ret)
+			return ret;
+
+		if (inst->hfi_rc_type == HFI_RATE_CONTROL_OFF) {
+			ret = iris_set_frame_qp(inst, inst->codec == V4L2_PIX_FMT_H264 ?
+					       I_FRAME_QP_H264 : I_FRAME_QP_HEVC);
+			if (ret)
+				return ret;
+		}
+	}
+
 	for (i = 1; i < INST_FW_CAP_MAX; i++) {
+		if (set_rate_mode_first && i == BITRATE_MODE)
+			continue;
+		if (legacy_h264 && (i == ENTROPY_MODE || i == PROFILE_H264 ||
+		    i == LEVEL_H264 || i == PROFILE_HEVC || i == LEVEL_HEVC))
+			continue;
 		cap = &inst->fw_caps[i];
 		if (!iris_valid_cap_id(cap->cap_id))
 			continue;

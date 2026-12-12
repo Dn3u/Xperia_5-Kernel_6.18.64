@@ -8,7 +8,9 @@
 #include <linux/kernel.h>
 #include <linux/mfd/wcd934x/registers.h>
 #include <linux/mfd/wcd934x/wcd934x.h>
+#include <linux/extcon.h>
 #include <linux/module.h>
+#include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
@@ -551,6 +553,11 @@ struct wcd934x_codec {
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
 	bool mbhc_started;
+	struct extcon_dev *mbhc_extcon;
+	struct notifier_block mbhc_typec_nb;
+	struct work_struct mbhc_typec_work;
+	bool mbhc_typec_registered;
+	bool mbhc_typec_present;
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
@@ -1875,6 +1882,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
 	struct slim_stream_config *cfg;
+	int ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1885,8 +1893,21 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
+		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		if (ret) {
+			dev_err(wcd->dev, "x5-slim: prepare dir=%d mask=%#lx failed: %d\n",
+				cfg->direction, cfg->port_mask, ret);
+			return ret;
+		}
+
+		ret = slim_stream_enable(dai_data->sruntime);
+		if (ret) {
+			slim_stream_unprepare(dai_data->sruntime);
+			dev_err(wcd->dev, "x5-slim: enable dir=%d mask=%#lx failed: %d\n",
+				cfg->direction, cfg->port_mask, ret);
+			return ret;
+		}
+
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
@@ -1924,15 +1945,11 @@ static int wcd934x_set_channel_map(struct snd_soc_dai *dai,
 		return -EINVAL;
 	}
 
-	for (i = 0; i < rx_num; i++) {
+	for (i = 0; i < rx_num; i++)
 		wcd->rx_chs[i].ch_num = rx_slot[i];
-		INIT_LIST_HEAD(&wcd->rx_chs[i].list);
-	}
 
-	for (i = 0; i < tx_num; i++) {
+	for (i = 0; i < tx_num; i++)
 		wcd->tx_chs[i].ch_num = tx_slot[i];
-		INIT_LIST_HEAD(&wcd->tx_chs[i].list);
-	}
 
 	return 0;
 }
@@ -2129,7 +2146,7 @@ static const struct clk_ops swclk_gate_ops = {
 
 };
 
-static struct clk *wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
+static int wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
 {
 	struct clk *parent = wcd->extclk;
 	struct device *dev = wcd->dev;
@@ -2141,7 +2158,7 @@ static struct clk *wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
 	int ret;
 
 	if (of_property_read_u32(np, "clock-frequency", &wcd->rate))
-		return NULL;
+		return 0;
 
 	parent_clk_name = __clk_get_name(parent);
 
@@ -2155,15 +2172,15 @@ static struct clk *wcd934x_register_mclk_output(struct wcd934x_codec *wcd)
 	wcd->hw.init = &init;
 
 	hw = &wcd->hw;
-	ret = devm_clk_hw_register(wcd->dev->parent, hw);
+	ret = devm_clk_hw_register(dev, hw);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
 	if (ret)
-		return ERR_PTR(ret);
+		return ret;
 
-	return NULL;
+	return 0;
 }
 
 static int wcd934x_init_dmic(struct snd_soc_component *comp)
@@ -2175,6 +2192,7 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 	ret = wcd_dt_parse_micbias_info(&wcd->common);
 	if (ret)
 		return ret;
+	wcd->mbhc_cfg.micb_mv = wcd->common.micb_mv[MIC_BIAS_2 - 1];
 
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB1,
 				      WCD934X_MICB_VAL_MASK, wcd->common.micb_vout[0]);
@@ -2981,6 +2999,50 @@ static int wcd934x_mbhc_init(struct snd_soc_component *component)
 	return 0;
 }
 
+static void wcd934x_mbhc_typec_update(struct work_struct *work)
+{
+	struct wcd934x_codec *wcd = container_of(work, struct wcd934x_codec,
+						 mbhc_typec_work);
+	int present, ret;
+
+	present = extcon_get_state(wcd->mbhc_extcon, EXTCON_JACK_HEADPHONE);
+	if (present < 0 || !!present == wcd->mbhc_typec_present)
+		return;
+
+	if (present)
+		ret = wcd_mbhc_typec_report_plug(wcd->mbhc);
+	else
+		ret = wcd_mbhc_typec_report_unplug(wcd->mbhc);
+	if (!ret)
+		wcd->mbhc_typec_present = !!present;
+
+	if (ret)
+		dev_warn(wcd->component->dev, "Unable to report headset jack state: %d\n", ret);
+}
+
+static int wcd934x_mbhc_typec_notify(struct notifier_block *nb,
+				      unsigned long event, void *ptr)
+{
+	struct wcd934x_codec *wcd = container_of(nb, struct wcd934x_codec,
+						 mbhc_typec_nb);
+
+	schedule_work(&wcd->mbhc_typec_work);
+
+	return NOTIFY_OK;
+}
+
+static void wcd934x_mbhc_typec_unregister(struct wcd934x_codec *wcd)
+{
+	if (!wcd->mbhc_typec_registered)
+		return;
+
+	extcon_unregister_notifier(wcd->mbhc_extcon, EXTCON_JACK_HEADPHONE,
+				   &wcd->mbhc_typec_nb);
+	cancel_work_sync(&wcd->mbhc_typec_work);
+	wcd->mbhc_typec_registered = false;
+	wcd->mbhc_typec_present = false;
+}
+
 static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 {
 	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
@@ -2988,8 +3050,88 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 	if (!wcd->mbhc)
 		return;
 
+	wcd934x_mbhc_typec_unregister(wcd);
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc_started = false;
 }
+
+static bool wcd934x_is_bahamut(struct snd_soc_component *component)
+{
+	return of_device_is_compatible(component->card->dev->of_node,
+				       "sony,bahamut-sndcard");
+}
+
+static int wcd934x_bahamut_init_routes(struct wcd934x_codec *wcd)
+{
+	static const struct {
+		const struct soc_enum *selector;
+		const char *input;
+	} routes[] = {
+		{ &rx_int7_1_mix_inp0_chain_enum, "RX0" },
+		{ &rx_int8_1_mix_inp0_chain_enum, "RX1" },
+		{ &rx_int1_1_mix_inp0_chain_enum, "RX2" },
+		{ &rx_int2_1_mix_inp0_chain_enum, "RX3" },
+		{ &rx_int1_dem_inp_mux_enum, "CLSH_DSM_OUT" },
+		{ &rx_int2_dem_inp_mux_enum, "CLSH_DSM_OUT" },
+		{ &tx_dmic_mux6_enum, "DMIC3" },
+		{ &tx_adc_mux6_enum, "DMIC" },
+		{ &cdc_if_tx6_mux_enum, "DEC6" },
+		{ &tx_dmic_mux7_enum, "DMIC0" },
+		{ &tx_dmic_mux8_enum, "DMIC0" },
+		{ &tx_adc_mux8_enum, "DMIC" },
+		{ &cdc_if_tx8_mux_enum, "DEC8" },
+		{ &tx_amic_mux1_enum, "ADC2" },
+		{ &tx_adc_mux1_enum, "AMIC" },
+		{ &cdc_if_tx1_mux_enum, "DEC1" },
+		{ &tx_adc_mux7_enum, "DMIC" },
+		{ &cdc_if_tx7_mux_enum, "DEC7" },
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(routes); i++) {
+		const struct soc_enum *e = routes[i].selector;
+		int item = match_string(e->texts, e->items, routes[i].input);
+		unsigned int val;
+
+		if (item < 0)
+			return item;
+		val = snd_soc_enum_item_to_val(e, item);
+
+		ret = regmap_update_bits(wcd->regmap, e->reg, e->mask << e->shift_l,
+					 val << e->shift_l);
+		if (ret)
+			return ret;
+	}
+
+	/* The call path is DEC7. The stereo recording path uses DEC8 and DEC6. */
+	ret = regmap_set_bits(wcd->regmap, WCD934X_CDC_TX6_TX_PATH_CFG0, BIT(7));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(wcd->regmap, WCD934X_CDC_TX8_TX_PATH_CFG0, BIT(7));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(wcd->regmap, WCD934X_CDC_TX7_TX_PATH_CFG0, BIT(7));
+	if (ret)
+		return ret;
+
+	list_add_tail(&wcd->rx_chs[WCD934X_RX0].list, &wcd->dai[AIF1_PB].slim_ch_list);
+	list_add_tail(&wcd->rx_chs[WCD934X_RX1].list, &wcd->dai[AIF1_PB].slim_ch_list);
+	list_add_tail(&wcd->rx_chs[WCD934X_RX2].list, &wcd->dai[AIF2_PB].slim_ch_list);
+	list_add_tail(&wcd->rx_chs[WCD934X_RX3].list, &wcd->dai[AIF2_PB].slim_ch_list);
+	list_add_tail(&wcd->tx_chs[WCD934X_TX7].list, &wcd->dai[AIF1_CAP].slim_ch_list);
+	/* SLIMbus consumes channel numbers in ascending physical port order. */
+	list_add_tail(&wcd->tx_chs[WCD934X_TX6].list, &wcd->dai[AIF3_CAP].slim_ch_list);
+	list_add_tail(&wcd->tx_chs[WCD934X_TX8].list, &wcd->dai[AIF3_CAP].slim_ch_list);
+	list_add_tail(&wcd->tx_chs[WCD934X_TX1].list, &wcd->dai[AIF2_CAP].slim_ch_list);
+
+	return 0;
+}
+
+static const DECLARE_TLV_DB_SCALE(wcd934x_bahamut_hph_gain, -8400, 100, 0);
+static const struct snd_kcontrol_new wcd934x_bahamut_hph_volume =
+	SOC_DOUBLE_R_S_TLV("Headphone Playback Volume", WCD934X_CDC_RX1_RX_VOL_CTL,
+			   WCD934X_CDC_RX2_RX_VOL_CTL, 0, -84, 0, 7, 0,
+			   wcd934x_bahamut_hph_gain);
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
 {
@@ -3011,18 +3153,34 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
+	for (i = 0; i < ARRAY_SIZE(wcd->rx_chs); i++)
+		INIT_LIST_HEAD(&wcd->rx_chs[i].list);
+	for (i = 0; i < ARRAY_SIZE(wcd->tx_chs); i++)
+		INIT_LIST_HEAD(&wcd->tx_chs[i].list);
 
+	if (wcd934x_is_bahamut(component)) {
+		ret = wcd934x_bahamut_init_routes(wcd);
+		if (ret)
+			goto err_free_clsh;
+		ret = snd_soc_add_component_controls(component, &wcd934x_bahamut_hph_volume, 1);
+		if (ret)
+			goto err_free_clsh;
+	}
 
 	ret = wcd934x_init_dmic(component);
 	if (ret) {
 		dev_err(component->dev, "Failed to Initialize micbias\n");
-		return ret;
+		goto err_free_clsh;
 	}
 
 	if (wcd934x_mbhc_init(component))
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
 
 	return 0;
+
+err_free_clsh:
+	wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+	return ret;
 }
 
 static void wcd934x_comp_remove(struct snd_soc_component *comp)
@@ -3300,6 +3458,10 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
 	int prev_mux_idx = wcd->rx_port_value[port_id];
 	int aif_id;
 
+	if (wcd934x_is_bahamut(wcd->component) &&
+	    port_id <= WCD934X_RX3)
+		return -EPERM;
+
 	mux_idx = ucontrol->value.enumerated.item[0];
 
 	if (mux_idx == prev_mux_idx)
@@ -3381,6 +3543,16 @@ static int wcd934x_int_dem_inp_mux_put(struct snd_kcontrol *kc,
 	return snd_soc_dapm_put_enum_double(kc, ucontrol);
 }
 
+/* Bahamut's stereo capture selectors are board wiring. */
+static int wcd934x_stereo_enum_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	if (wcd934x_is_bahamut(snd_soc_dapm_kcontrol_component(kcontrol)))
+		return 0;
+
+	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
+}
+
 static int wcd934x_dec_enum_put(struct snd_kcontrol *kcontrol,
 				struct snd_ctl_elem_value *ucontrol)
 {
@@ -3391,6 +3563,9 @@ static int wcd934x_dec_enum_put(struct snd_kcontrol *kcontrol,
 	u8 mic_sel;
 
 	comp = snd_soc_dapm_kcontrol_component(kcontrol);
+	if (wcd934x_is_bahamut(comp) &&
+	    (e == &tx_adc_mux6_enum || e == &tx_adc_mux8_enum))
+		return 0;
 
 	val = ucontrol->value.enumerated.item[0];
 	if (val > e->items - 1)
@@ -3669,13 +3844,15 @@ static const struct snd_kcontrol_new tx_dmic_mux5 =
 	SOC_DAPM_ENUM("DMIC MUX5 Mux", tx_dmic_mux5_enum);
 
 static const struct snd_kcontrol_new tx_dmic_mux6 =
-	SOC_DAPM_ENUM("DMIC MUX6 Mux", tx_dmic_mux6_enum);
+	SOC_DAPM_ENUM_EXT("DMIC MUX6 Mux", tx_dmic_mux6_enum,
+			  snd_soc_dapm_get_enum_double, wcd934x_stereo_enum_put);
 
 static const struct snd_kcontrol_new tx_dmic_mux7 =
 	SOC_DAPM_ENUM("DMIC MUX7 Mux", tx_dmic_mux7_enum);
 
 static const struct snd_kcontrol_new tx_dmic_mux8 =
-	SOC_DAPM_ENUM("DMIC MUX8 Mux", tx_dmic_mux8_enum);
+	SOC_DAPM_ENUM_EXT("DMIC MUX8 Mux", tx_dmic_mux8_enum,
+			  snd_soc_dapm_get_enum_double, wcd934x_stereo_enum_put);
 
 static const struct snd_kcontrol_new tx_amic_mux0 =
 	SOC_DAPM_ENUM("AMIC MUX0 Mux", tx_amic_mux0_enum);
@@ -3748,11 +3925,13 @@ static const struct snd_kcontrol_new cdc_if_tx4_mux =
 static const struct snd_kcontrol_new cdc_if_tx5_mux =
 	SOC_DAPM_ENUM("CDC_IF TX5 MUX Mux", cdc_if_tx5_mux_enum);
 static const struct snd_kcontrol_new cdc_if_tx6_mux =
-	SOC_DAPM_ENUM("CDC_IF TX6 MUX Mux", cdc_if_tx6_mux_enum);
+	SOC_DAPM_ENUM_EXT("CDC_IF TX6 MUX Mux", cdc_if_tx6_mux_enum,
+			  snd_soc_dapm_get_enum_double, wcd934x_stereo_enum_put);
 static const struct snd_kcontrol_new cdc_if_tx7_mux =
 	SOC_DAPM_ENUM("CDC_IF TX7 MUX Mux", cdc_if_tx7_mux_enum);
 static const struct snd_kcontrol_new cdc_if_tx8_mux =
-	SOC_DAPM_ENUM("CDC_IF TX8 MUX Mux", cdc_if_tx8_mux_enum);
+	SOC_DAPM_ENUM_EXT("CDC_IF TX8 MUX Mux", cdc_if_tx8_mux_enum,
+			  snd_soc_dapm_get_enum_double, wcd934x_stereo_enum_put);
 static const struct snd_kcontrol_new cdc_if_tx9_mux =
 	SOC_DAPM_ENUM("CDC_IF TX9 MUX Mux", cdc_if_tx9_mux_enum);
 static const struct snd_kcontrol_new cdc_if_tx10_mux =
@@ -3792,6 +3971,10 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 	struct wcd934x_slim_ch *ch, *c;
 	int dai_id = widget->shift;
 	int port_id = mixer->shift;
+
+	if (wcd934x_is_bahamut(wcd->component) &&
+	    port_id >= WCD934X_TX6 && port_id <= WCD934X_TX8)
+		return -EPERM;
 
 	/* only add to the list if value not set */
 	if (enable == wcd->tx_port_value[port_id])
@@ -5764,20 +5947,39 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 				  struct snd_soc_jack *jack, void *data)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
-	int ret = 0;
+	int ret;
 
 	if (!wcd->mbhc)
 		return -ENOTSUPP;
 
-	if (jack && !wcd->mbhc_started) {
-		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
-		wcd->mbhc_started = true;
-	} else if (wcd->mbhc_started) {
-		wcd_mbhc_stop(wcd->mbhc);
-		wcd->mbhc_started = false;
+	if (!jack) {
+		if (wcd->mbhc_started) {
+			wcd934x_mbhc_typec_unregister(wcd);
+			wcd_mbhc_stop(wcd->mbhc);
+			wcd->mbhc_started = false;
+		}
+		return 0;
 	}
+	if (wcd->mbhc_started)
+		return 0;
 
-	return ret;
+	ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
+	if (ret)
+		return ret;
+
+	if (wcd->mbhc_extcon) {
+		ret = extcon_register_notifier(wcd->mbhc_extcon, EXTCON_JACK_HEADPHONE,
+					      &wcd->mbhc_typec_nb);
+		if (ret) {
+			wcd_mbhc_stop(wcd->mbhc);
+			return ret;
+		}
+		wcd->mbhc_typec_registered = true;
+		schedule_work(&wcd->mbhc_typec_work);
+	}
+	wcd->mbhc_started = true;
+
+	return 0;
 }
 
 static const struct snd_soc_component_driver wcd934x_component_drv = {
@@ -5807,6 +6009,17 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	struct wcd_mbhc_config *cfg = &wcd->mbhc_cfg;
 	struct device_node *ifc_dev_np;
 
+	if (of_property_present(dev->of_node, "extcon")) {
+		wcd->mbhc_extcon = extcon_get_edev_by_phandle(dev, 0);
+		if (IS_ERR(wcd->mbhc_extcon))
+			return dev_err_probe(dev, PTR_ERR(wcd->mbhc_extcon),
+					     "Could not get USB-C analog connector\n");
+
+		cfg->typec_analog_mux = true;
+		INIT_WORK(&wcd->mbhc_typec_work, wcd934x_mbhc_typec_update);
+		wcd->mbhc_typec_nb.notifier_call = wcd934x_mbhc_typec_notify;
+	}
+
 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!ifc_dev_np)
 		return dev_err_probe(dev, -EINVAL, "No Interface device found\n");
@@ -5832,7 +6045,6 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	cfg->anc_micbias = MIC_BIAS_2;
 	cfg->v_hs_max = WCD_MBHC_HS_V_MAX;
 	cfg->num_btn = WCD934X_MBHC_MAX_BUTTONS;
-	cfg->micb_mv = wcd->common.micb_mv[1];
 	cfg->linein_th = 5000;
 	cfg->hs_thr = 1700;
 	cfg->hph_thr = 50;
@@ -5888,7 +6100,9 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to request slimbus irq\n");
 
-	wcd934x_register_mclk_output(wcd);
+	ret = wcd934x_register_mclk_output(wcd);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register codec MCLK\n");
 	platform_set_drvdata(pdev, wcd);
 
 	return devm_snd_soc_register_component(dev, &wcd934x_component_drv,

@@ -40,6 +40,9 @@ void ipa_uc_deconfig(struct ipa *ipa);
  * message (in ipa_uc_response_hdlr()) we drop this power reference.
  */
 void ipa_uc_power(struct ipa *ipa);
+void ipa_uc_trace_snapshot(struct ipa *ipa, const char *stage);
+void ipa_uc_trace_start(struct ipa *ipa);
+void ipa_uc_trace_stop(struct ipa *ipa);
 
 /**
  * ipa_uc_panic_notifier()

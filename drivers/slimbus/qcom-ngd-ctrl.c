@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
 #include <linux/slimbus.h>
@@ -67,6 +68,8 @@
 
 /* User defined commands */
 #define SLIM_USR_MC_GENERIC_ACK	0x25
+#define SLIM_USR_ACK_SUCCESS		BIT(5)
+#define SLIM_USR_CHAN_REMOVE		2
 #define SLIM_USR_MC_MASTER_CAPABILITY	0x0
 #define SLIM_USR_MC_REPORT_SATELLITE	0x1
 #define SLIM_USR_MC_ADDR_QUERY		0xD
@@ -104,11 +107,18 @@
 
 struct ngd_reg_offset_data {
 	u32 offset, size;
+	bool local_ngd_pair;
 };
 
 static const struct ngd_reg_offset_data ngd_v1_5_offset_info = {
 	.offset = 0x1000,
 	.size = 0x1000,
+};
+
+static const struct ngd_reg_offset_data ngd_sm8150_offset_info = {
+	.offset = 0x1000,
+	.size = 0x1000,
+	.local_ngd_pair = true,
 };
 
 enum qcom_slim_ngd_state {
@@ -993,6 +1003,27 @@ static int qcom_slim_calc_coef(struct slim_stream_runtime *rt, int *exp)
 	return coef;
 }
 
+static int qcom_slim_ngd_channel_xfer(struct slim_controller *ctrl,
+				      struct slim_msg_txn *txn, bool check_ack)
+{
+	int ret;
+
+	txn->msg->rbuf[0] = 0;
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, txn);
+	if (ret) {
+		slim_free_txn_tid(ctrl, txn);
+		return ret;
+	}
+
+	if (check_ack && !(txn->msg->rbuf[0] & SLIM_USR_ACK_SUCCESS)) {
+		dev_err(ctrl->dev, "Channel command %#x rejected: status %#x\n",
+			txn->mc, txn->msg->rbuf[0]);
+		return -EIO;
+	}
+
+	return 0;
+}
+
 static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 {
 	struct slim_device *sdev = rt->dev;
@@ -1001,6 +1032,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
 	u8 rbuf[SLIM_MSGQ_BUF_LEN];
 	struct slim_msg_txn txn = {0,};
+	bool lpcm = rt->ports[0].ch.data_fmt == SLIM_CH_DATA_FMT_LPCM_AUDIO;
 	int i, ret;
 
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
@@ -1018,7 +1050,11 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 		if (txn.msg->num_bytes == 0) {
 			int exp = 0, coef = 0;
 
-			wbuf[txn.msg->num_bytes++] = sdev->laddr;
+			if (port->ch.data_fmt)
+				wbuf[txn.msg->num_bytes++] = (sdev->laddr & 0x1f) |
+							    (port->ch.data_fmt << 5);
+			else
+				wbuf[txn.msg->num_bytes++] = sdev->laddr;
 			wbuf[txn.msg->num_bytes] = rt->bps >> 2 |
 						   (port->ch.aux_fmt << 6);
 
@@ -1037,7 +1073,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 			txn.msg->num_bytes++;
 			wbuf[txn.msg->num_bytes++] = exp << 4 | rt->prot;
 
-			if (rt->prot == SLIM_PROTO_ISO)
+			if (rt->prot == SLIM_PROTO_ISO && !port->ch.data_fmt)
 				wbuf[txn.msg->num_bytes++] =
 						port->ch.prrate |
 						SLIM_CHANNEL_CONTENT_FL;
@@ -1056,13 +1092,10 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 
 	txn.mc = SLIM_USR_MC_DEF_ACT_CHAN;
 	txn.rl = txn.msg->num_bytes + 4;
-	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
-		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
-				txn.mt);
+
+	ret = qcom_slim_ngd_channel_xfer(ctrl, &txn, lpcm);
+	if (ret)
 		return ret;
-	}
 
 	txn.mc = SLIM_USR_MC_RECONFIG_NOW;
 	txn.msg->num_bytes = 2;
@@ -1076,14 +1109,52 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	}
 
 	wbuf[0] = txn.tid;
-	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
-		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
-				txn.mt);
-	}
+	return qcom_slim_ngd_channel_xfer(ctrl, &txn, lpcm);
+}
 
-	return ret;
+static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
+{
+	struct slim_device *sdev = rt->dev;
+	struct slim_controller *ctrl = sdev->ctrl;
+	u8 wbuf[SLIM_MSGQ_BUF_LEN], rbuf[SLIM_MSGQ_BUF_LEN];
+	struct slim_val_inf msg = { .wbuf = wbuf, .rbuf = rbuf };
+	struct slim_msg_txn txn = {
+		.mt = SLIM_MSG_MT_DEST_REFERRED_USER,
+		.dt = SLIM_MSG_DEST_LOGICALADDR,
+		.la = SLIM_LA_MGR,
+		.msg = &msg,
+	};
+	int i, ret;
+
+	if (rt->ports[0].ch.data_fmt != SLIM_CH_DATA_FMT_LPCM_AUDIO)
+		return -EOPNOTSUPP;
+
+	ret = slim_alloc_txn_tid(ctrl, &txn);
+	if (ret)
+		return ret;
+
+	wbuf[0] = (SLIM_USR_CHAN_REMOVE << 6) | (sdev->laddr & 0x1f);
+	wbuf[1] = txn.tid;
+	for (i = 0; i < rt->num_ports; i++)
+		wbuf[i + 2] = rt->ports[i].ch.id;
+	msg.num_bytes = rt->num_ports + 2;
+	txn.mc = SLIM_USR_MC_CHAN_CTRL;
+	txn.rl = msg.num_bytes + 4;
+	ret = qcom_slim_ngd_channel_xfer(ctrl, &txn, true);
+	if (ret)
+		return ret;
+
+	ret = slim_alloc_txn_tid(ctrl, &txn);
+	if (ret)
+		return ret;
+
+	txn.mc = SLIM_USR_MC_RECONFIG_NOW;
+	msg.num_bytes = 2;
+	txn.rl = msg.num_bytes + 4;
+	wbuf[0] = txn.tid;
+	wbuf[1] = sdev->laddr;
+
+	return qcom_slim_ngd_channel_xfer(ctrl, &txn, true);
 }
 
 static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
@@ -1432,6 +1503,9 @@ static const struct of_device_id qcom_slim_ngd_dt_match[] = {
 	},{
 		.compatible = "qcom,slim-ngd-v2.1.0",
 		.data = &ngd_v1_5_offset_info,
+	}, {
+		.compatible = "qcom,sm8150-slim-ngd",
+		.data = &ngd_sm8150_offset_info,
 	},
 	{}
 };
@@ -1554,8 +1628,16 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 			of_node_put(node);
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
+		/*
+		 * SM8150 maps each NGD pair in a separate I/O resource.
+		 * The upper ID bits still select the QMI hardware instance.
+		 */
+		if (data->local_ngd_pair)
+			ngd->base = ctrl->base + data->offset +
+				(!(id & 1) ? data->size : 0);
+		else
+			ngd->base = ctrl->base + id * data->offset +
+				(id - 1) * data->size;
 
 		return 0;
 	}
@@ -1601,6 +1683,21 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	int irq;
 	int ret;
 	struct pdr_service *pds;
+	struct pinctrl *pins;
+
+	if (of_device_is_compatible(dev->of_node, "qcom,sm8150-slim-ngd")) {
+		if (!of_property_present(dev->of_node, "pinctrl-0"))
+			return dev_err_probe(dev, -EINVAL, "missing default SLIMbus pinctrl state\n");
+		pins = devm_pinctrl_get_select_default(dev);
+		if (IS_ERR(pins)) {
+			int error = PTR_ERR(pins);
+
+			if (error == -ENODEV)
+				error = -EPROBE_DEFER;
+			return dev_err_probe(dev, error,
+					     "could not select default SLIMbus pinctrl state\n");
+		}
+	}
 
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
@@ -1631,6 +1728,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
 	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
 	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
+	ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
 	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
 	ctrl->ctrl.wakeup = NULL;
 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;

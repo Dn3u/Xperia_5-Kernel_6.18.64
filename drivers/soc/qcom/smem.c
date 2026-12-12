@@ -4,6 +4,8 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/hwspinlock.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -1118,6 +1120,54 @@ static int qcom_smem_resolve_mem(struct qcom_smem *smem, const char *name,
 	return 0;
 }
 
+/* SMEM item IDs from the downstream Qualcomm SMEM ABI. */
+static int x5_modem_smem_show(struct seq_file *file, void *unused)
+{
+	static const struct {
+		unsigned int id;
+		const char *name;
+	} items[] = {
+		{ 78, "log_index" },
+		{ 79, "log_entries" },
+		{ 81, "static_log" },
+		{ 85, "smsm_state" },
+		{ 106, "apps_boot_mode" },
+		{ 407, "power_log" },
+		{ 408, "crash_log" },
+		{ 409, "f3_trace" },
+		{ 421, "ssr_reason" },
+		{ 469, "image_versions" },
+		{ 477, "modem_wifi_coexistence" },
+	};
+	static const unsigned int hosts[] = { QCOM_SMEM_HOST_ANY, 1 };
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(hosts); i++) {
+		const char *scope = i ? "modem" : "global";
+
+		for (j = 0; j < ARRAY_SIZE(items); j++) {
+			size_t size;
+			const __le32 *item;
+
+			item = qcom_smem_get(hosts[i], items[j].id, &size);
+			seq_printf(file, "%s %s %u ", scope, items[j].name, items[j].id);
+			if (IS_ERR(item)) {
+				seq_printf(file, "error=%ld\n", PTR_ERR(item));
+				continue;
+			}
+			seq_printf(file, "size=%zu", size);
+			if (items[j].id == 78 && size >= sizeof(*item))
+				seq_printf(file, " index=%u", le32_to_cpu(READ_ONCE(*item)));
+			seq_putc(file, '\n');
+		}
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(x5_modem_smem);
+
+static struct dentry *x5_modem_smem_status;
+
 static int qcom_smem_probe(struct platform_device *pdev)
 {
 	struct smem_header *header;
@@ -1231,6 +1281,8 @@ static int qcom_smem_probe(struct platform_device *pdev)
 		return ret;
 
 	__smem = smem;
+	x5_modem_smem_status = debugfs_create_file("x5_modem_smem_status", 0400,
+						  NULL, NULL, &x5_modem_smem_fops);
 
 	smem->socinfo = platform_device_register_data(&pdev->dev, "qcom-socinfo",
 						      PLATFORM_DEVID_NONE, NULL,
@@ -1243,6 +1295,7 @@ static int qcom_smem_probe(struct platform_device *pdev)
 
 static void qcom_smem_remove(struct platform_device *pdev)
 {
+	debugfs_remove(x5_modem_smem_status);
 	platform_device_unregister(__smem->socinfo);
 
 	__smem = NULL;

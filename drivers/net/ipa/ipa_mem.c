@@ -290,10 +290,9 @@ static bool ipa_mem_valid(struct ipa *ipa, const struct ipa_mem_data *mem_data)
 }
 
 /* Do all memory regions fit within the IPA local memory? */
-static bool ipa_mem_size_valid(struct ipa *ipa)
+static bool ipa_mem_size_valid(struct ipa *ipa, u32 limit)
 {
 	struct device *dev = ipa->dev;
-	u32 limit = ipa->mem_size;
 	u32 i;
 
 	for (i = 0; i < ipa->mem_count; i++) {
@@ -323,6 +322,7 @@ int ipa_mem_config(struct ipa *ipa)
 	const struct ipa_mem *mem;
 	const struct reg *reg;
 	dma_addr_t addr;
+	u32 mapped_size;
 	u32 mem_size;
 	void *virt;
 	u32 val;
@@ -337,19 +337,21 @@ int ipa_mem_config(struct ipa *ipa)
 
 	/* Make sure the end is within the region's mapped space */
 	mem_size = 8 * reg_decode(reg, MEM_SIZE, val);
+	if (ipa->mem_offset >= ipa->mem_size) {
+		dev_err(dev, "IPA memory starts outside the mapped region\n");
+		return -EINVAL;
+	}
+	mapped_size = ipa->mem_size - ipa->mem_offset;
 
-	/* If the sizes don't match, issue a warning */
-	if (ipa->mem_offset + mem_size < ipa->mem_size) {
+	if (mem_size < mapped_size)
 		dev_warn(dev, "limiting IPA memory size to 0x%08x\n",
 			 mem_size);
-		ipa->mem_size = mem_size;
-	} else if (ipa->mem_offset + mem_size > ipa->mem_size) {
+	else if (mem_size > mapped_size)
 		dev_dbg(dev, "ignoring larger reported memory size: 0x%08x\n",
 			mem_size);
-	}
 
 	/* We know our memory size; make sure regions are all in range */
-	if (!ipa_mem_size_valid(ipa))
+	if (!ipa_mem_size_valid(ipa, min(mem_size, mapped_size)))
 		return -EINVAL;
 
 	/* Prealloc DMA memory for zeroing regions */

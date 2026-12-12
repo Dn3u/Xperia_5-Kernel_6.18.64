@@ -411,50 +411,117 @@ REG_STRIDE(IRQ_SUSPEND_EN, irq_suspend_en,
 REG_STRIDE(IRQ_SUSPEND_CLR, irq_suspend_clr,
 	   0x00003038 + 0x1000 * GSI_EE_AP, 0x0004);
 
-static const struct reg *reg_array[] = {
-	[COMP_CFG]			= &reg_comp_cfg,
-	[CLKON_CFG]			= &reg_clkon_cfg,
-	[ROUTE]				= &reg_route,
-	[SHARED_MEM_SIZE]		= &reg_shared_mem_size,
-	[QSB_MAX_WRITES]		= &reg_qsb_max_writes,
-	[QSB_MAX_READS]			= &reg_qsb_max_reads,
+static const struct reg reg_idle_indication_cfg_v4_1 = {
+	.name	= "IDLE_INDICATION_CFG",
+	.offset	= 0x00000220,
+	.fcount	= ARRAY_SIZE(reg_idle_indication_cfg_fmask),
+	.fmask	= reg_idle_indication_cfg_fmask,
+};
+
+static const u32 reg_endp_init_ctrl_v4_1_fmask[] = {
+	[ENDP_DELAY]			= BIT(1),
+};
+
+REG_STRIDE_FIELDS(ENDP_INIT_CTRL, endp_init_ctrl_v4_1, 0x00000800, 0x0070);
+
+static const u32 reg_endp_init_hol_block_timer_v4_1_fmask[] = {
+	[TIMER_BASE_VALUE]		= GENMASK(31, 0),
+};
+
+REG_STRIDE_FIELDS(ENDP_INIT_HOL_BLOCK_TIMER, endp_init_hol_block_timer_v4_1,
+		  0x00000830, 0x0070);
+
+static const u32 reg_endp_init_rsrc_grp_v4_1_fmask[] = {
+	[ENDP_RSRC_GRP]			= GENMASK(1, 0),
+};
+
+REG_STRIDE_FIELDS(ENDP_INIT_RSRC_GRP, endp_init_rsrc_grp_v4_1,
+		  0x00000838, 0x0070);
+
+static const u32 reg_endp_filter_router_hsh_cfg_v4_1_fmask[] = {
+	[FILTER_HASH_MSK_SRC_ID]		= BIT(0),
+	[FILTER_HASH_MSK_SRC_IP]		= BIT(1),
+	[FILTER_HASH_MSK_DST_IP]		= BIT(2),
+	[FILTER_HASH_MSK_SRC_PORT]	= BIT(3),
+	[FILTER_HASH_MSK_DST_PORT]	= BIT(4),
+	[FILTER_HASH_MSK_PROTOCOL]	= BIT(5),
+	[FILTER_HASH_MSK_METADATA]	= BIT(6),
+	[FILTER_HASH_MSK_ALL]		= GENMASK(6, 0),
+	[ROUTER_HASH_MSK_SRC_ID]		= BIT(16),
+	[ROUTER_HASH_MSK_SRC_IP]		= BIT(17),
+	[ROUTER_HASH_MSK_DST_IP]		= BIT(18),
+	[ROUTER_HASH_MSK_SRC_PORT]	= BIT(19),
+	[ROUTER_HASH_MSK_DST_PORT]	= BIT(20),
+	[ROUTER_HASH_MSK_PROTOCOL]	= BIT(21),
+	[ROUTER_HASH_MSK_METADATA]	= BIT(22),
+	[ROUTER_HASH_MSK_ALL]		= GENMASK(22, 16),
+};
+
+REG_STRIDE_FIELDS(ENDP_FILTER_ROUTER_HSH_CFG, endp_filter_router_hsh_cfg_v4_1,
+		  0x0000085c, 0x0070);
+
+#define IPA_V4_1_V4_2_COMMON_REGS \
+	[COMP_CFG]			= &reg_comp_cfg, \
+	[CLKON_CFG]			= &reg_clkon_cfg, \
+	[ROUTE]				= &reg_route, \
+	[SHARED_MEM_SIZE]		= &reg_shared_mem_size, \
+	[QSB_MAX_WRITES]		= &reg_qsb_max_writes, \
+	[QSB_MAX_READS]			= &reg_qsb_max_reads, \
+	[STATE_AGGR_ACTIVE]		= &reg_state_aggr_active, \
+	[IPA_BCR]			= &reg_ipa_bcr, \
+	[LOCAL_PKT_PROC_CNTXT]		= &reg_local_pkt_proc_cntxt, \
+	[AGGR_FORCE_CLOSE]		= &reg_aggr_force_close, \
+	[COUNTER_CFG]			= &reg_counter_cfg, \
+	[IPA_TX_CFG]			= &reg_ipa_tx_cfg, \
+	[FLAVOR_0]			= &reg_flavor_0, \
+	[SRC_RSRC_GRP_01_RSRC_TYPE]	= &reg_src_rsrc_grp_01_rsrc_type, \
+	[SRC_RSRC_GRP_23_RSRC_TYPE]	= &reg_src_rsrc_grp_23_rsrc_type, \
+	[DST_RSRC_GRP_01_RSRC_TYPE]	= &reg_dst_rsrc_grp_01_rsrc_type, \
+	[DST_RSRC_GRP_23_RSRC_TYPE]	= &reg_dst_rsrc_grp_23_rsrc_type, \
+	[ENDP_INIT_CFG]			= &reg_endp_init_cfg, \
+	[ENDP_INIT_NAT]			= &reg_endp_init_nat, \
+	[ENDP_INIT_HDR]			= &reg_endp_init_hdr, \
+	[ENDP_INIT_HDR_EXT]		= &reg_endp_init_hdr_ext, \
+	[ENDP_INIT_HDR_METADATA_MASK]	= &reg_endp_init_hdr_metadata_mask, \
+	[ENDP_INIT_MODE]		= &reg_endp_init_mode, \
+	[ENDP_INIT_AGGR]		= &reg_endp_init_aggr, \
+	[ENDP_INIT_HOL_BLOCK_EN]	= &reg_endp_init_hol_block_en, \
+	[ENDP_INIT_DEAGGR]		= &reg_endp_init_deaggr, \
+	[ENDP_INIT_SEQ]			= &reg_endp_init_seq, \
+	[ENDP_STATUS]			= &reg_endp_status, \
+	[IPA_IRQ_STTS]			= &reg_ipa_irq_stts, \
+	[IPA_IRQ_EN]			= &reg_ipa_irq_en, \
+	[IPA_IRQ_CLR]			= &reg_ipa_irq_clr, \
+	[IPA_IRQ_UC]			= &reg_ipa_irq_uc, \
+	[IRQ_SUSPEND_INFO]		= &reg_irq_suspend_info, \
+	[IRQ_SUSPEND_EN]		= &reg_irq_suspend_en, \
+	[IRQ_SUSPEND_CLR]		= &reg_irq_suspend_clr,
+
+static const struct reg *reg_array_v4_1[] = {
+	IPA_V4_1_V4_2_COMMON_REGS
+	[FILT_ROUT_HASH_FLUSH] = &reg_filt_rout_hash_flush,
+	[ENDP_INIT_CTRL] = &reg_endp_init_ctrl_v4_1,
+	[ENDP_FILTER_ROUTER_HSH_CFG] = &reg_endp_filter_router_hsh_cfg_v4_1,
+	[IDLE_INDICATION_CFG] = &reg_idle_indication_cfg_v4_1,
+	[ENDP_INIT_HOL_BLOCK_TIMER] = &reg_endp_init_hol_block_timer_v4_1,
+	[ENDP_INIT_RSRC_GRP] = &reg_endp_init_rsrc_grp_v4_1,
+};
+
+static const struct reg *reg_array_v4_2[] = {
+	IPA_V4_1_V4_2_COMMON_REGS
 	[FILT_ROUT_HASH_EN]		= &reg_filt_rout_hash_en,
 	[FILT_ROUT_HASH_FLUSH]		= &reg_filt_rout_hash_flush,
-	[STATE_AGGR_ACTIVE]		= &reg_state_aggr_active,
-	[IPA_BCR]			= &reg_ipa_bcr,
-	[LOCAL_PKT_PROC_CNTXT]		= &reg_local_pkt_proc_cntxt,
-	[AGGR_FORCE_CLOSE]		= &reg_aggr_force_close,
-	[COUNTER_CFG]			= &reg_counter_cfg,
-	[IPA_TX_CFG]			= &reg_ipa_tx_cfg,
-	[FLAVOR_0]			= &reg_flavor_0,
 	[IDLE_INDICATION_CFG]		= &reg_idle_indication_cfg,
-	[SRC_RSRC_GRP_01_RSRC_TYPE]	= &reg_src_rsrc_grp_01_rsrc_type,
-	[SRC_RSRC_GRP_23_RSRC_TYPE]	= &reg_src_rsrc_grp_23_rsrc_type,
-	[DST_RSRC_GRP_01_RSRC_TYPE]	= &reg_dst_rsrc_grp_01_rsrc_type,
-	[DST_RSRC_GRP_23_RSRC_TYPE]	= &reg_dst_rsrc_grp_23_rsrc_type,
-	[ENDP_INIT_CFG]			= &reg_endp_init_cfg,
-	[ENDP_INIT_NAT]			= &reg_endp_init_nat,
-	[ENDP_INIT_HDR]			= &reg_endp_init_hdr,
-	[ENDP_INIT_HDR_EXT]		= &reg_endp_init_hdr_ext,
-	[ENDP_INIT_HDR_METADATA_MASK]	= &reg_endp_init_hdr_metadata_mask,
-	[ENDP_INIT_MODE]		= &reg_endp_init_mode,
-	[ENDP_INIT_AGGR]		= &reg_endp_init_aggr,
-	[ENDP_INIT_HOL_BLOCK_EN]	= &reg_endp_init_hol_block_en,
 	[ENDP_INIT_HOL_BLOCK_TIMER]	= &reg_endp_init_hol_block_timer,
-	[ENDP_INIT_DEAGGR]		= &reg_endp_init_deaggr,
 	[ENDP_INIT_RSRC_GRP]		= &reg_endp_init_rsrc_grp,
-	[ENDP_INIT_SEQ]			= &reg_endp_init_seq,
-	[ENDP_STATUS]			= &reg_endp_status,
-	[IPA_IRQ_STTS]			= &reg_ipa_irq_stts,
-	[IPA_IRQ_EN]			= &reg_ipa_irq_en,
-	[IPA_IRQ_CLR]			= &reg_ipa_irq_clr,
-	[IPA_IRQ_UC]			= &reg_ipa_irq_uc,
-	[IRQ_SUSPEND_INFO]		= &reg_irq_suspend_info,
-	[IRQ_SUSPEND_EN]		= &reg_irq_suspend_en,
-	[IRQ_SUSPEND_CLR]		= &reg_irq_suspend_clr,
+};
+
+const struct regs ipa_regs_v4_1 = {
+	.reg_count	= ARRAY_SIZE(reg_array_v4_1),
+	.reg		= reg_array_v4_1,
 };
 
 const struct regs ipa_regs_v4_2 = {
-	.reg_count	= ARRAY_SIZE(reg_array),
-	.reg		= reg_array,
+	.reg_count	= ARRAY_SIZE(reg_array_v4_2),
+	.reg		= reg_array_v4_2,
 };

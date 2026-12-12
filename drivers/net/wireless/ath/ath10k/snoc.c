@@ -1361,7 +1361,16 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
 	switch (type) {
 	case ATH10K_QMI_EVENT_FW_READY_IND:
 		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
-			ath10k_core_start_recovery(ar);
+			mutex_lock(&ar->conf_mutex);
+			if (test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags)) {
+				mutex_unlock(&ar->conf_mutex);
+				break;
+			}
+			wiphy_rfkill_set_hw_state_reason(ar->hw->wiphy, false,
+							 RFKILL_HARD_BLOCK_NOT_OWNER);
+			mutex_unlock(&ar->conf_mutex);
+			if (test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+				ath10k_core_start_recovery(ar);
 			break;
 		}
 
@@ -1376,8 +1385,18 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
 		set_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags);
 		break;
 	case ATH10K_QMI_EVENT_FW_DOWN_IND:
+		mutex_lock(&ar->conf_mutex);
+		/* An orderly stop of an already closed interface disabled
+		 * its Linux CE IRQs. Let the next open enable them normally.
+		 */
+		if (test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags) &&
+		    ar->state == ATH10K_STATE_OFF) {
+			mutex_unlock(&ar->conf_mutex);
+			break;
+		}
 		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
 		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+		mutex_unlock(&ar->conf_mutex);
 		break;
 	default:
 		ath10k_err(ar, "invalid fw indication: %llx\n", type);
@@ -1513,10 +1532,16 @@ static int ath10k_snoc_modem_notify(struct notifier_block *nb, unsigned long act
 	case QCOM_SSR_BEFORE_SHUTDOWN:
 		ath10k_dbg(ar, ATH10K_DBG_SNOC, "received modem %s event\n",
 			   notify_data->crashed ? "crashed" : "stopping");
-		if (!notify_data->crashed)
+		if (!notify_data->crashed) {
+			mutex_lock(&ar->conf_mutex);
 			set_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags);
-		else
+			if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags))
+				wiphy_rfkill_set_hw_state_reason(ar->hw->wiphy, true,
+								 RFKILL_HARD_BLOCK_NOT_OWNER);
+			mutex_unlock(&ar->conf_mutex);
+		} else {
 			clear_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags);
+		}
 		break;
 
 	case QCOM_SSR_AFTER_SHUTDOWN:

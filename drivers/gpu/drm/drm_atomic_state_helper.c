@@ -431,7 +431,15 @@ void
 __drm_atomic_helper_connector_state_reset(struct drm_connector_state *conn_state,
 					  struct drm_connector *connector)
 {
+	u64 value;
+
 	conn_state->connector = connector;
+	if (connector->max_bpc_property &&
+	    !drm_object_property_get_default_value(&connector->base,
+						   connector->max_bpc_property, &value)) {
+		conn_state->max_requested_bpc = value;
+		conn_state->max_bpc = value;
+	}
 }
 EXPORT_SYMBOL(__drm_atomic_helper_connector_state_reset);
 

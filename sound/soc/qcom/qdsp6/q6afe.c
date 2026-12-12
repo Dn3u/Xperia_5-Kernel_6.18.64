@@ -3,6 +3,8 @@
 // Copyright (c) 2018, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/completion.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <linux/uaccess.h>
@@ -28,9 +30,12 @@
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
+#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
+#define AFE_PARAM_ID_HDMI_DP_STREAM	0x000102B5
+#define AFE_PARAM_ID_HDMI_DP_CTL	0x000102B6
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
 #define AFE_MODULE_TDM			0x0001028A
 
@@ -42,6 +47,9 @@
 #define AFE_PARAM_ID_INT_DIGITAL_CDC_CLK_CONFIG	0x00010239
 
 #define AFE_PARAM_ID_SLIMBUS_CONFIG    0x00010212
+#define AFE_PARAM_ID_RT_PROXY_CONFIG	0x00010213
+#define AFE_API_VERSION_RT_PROXY_CONFIG	1
+#define AFE_SLIMBUS_DEVICE_2		0x1
 #define AFE_PARAM_ID_I2S_CONFIG	0x0001020D
 #define AFE_PARAM_ID_TDM_CONFIG	0x0001029D
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
@@ -83,6 +91,8 @@
 #define AFE_PORT_ID_HDMI_OVER_DP_RX	0x6020
 
 /* USB AFE port */
+#define AFE_PORT_ID_RT_PROXY_RX		0x2000
+#define AFE_PORT_ID_RT_PROXY_TX		0x2001
 #define AFE_PORT_ID_USB_RX                       0x7000
 
 #define AFE_API_VERSION_SLIMBUS_CONFIG 0x1
@@ -118,8 +128,10 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX      0x400b
 /* SLIMbus Rx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
 #define AFE_PORT_ID_PRIMARY_MI2S_TX         0x1001
 #define AFE_PORT_ID_SECONDARY_MI2S_RX       0x1002
@@ -367,6 +379,21 @@
 #define AFE_API_VERSION_CODEC_DMA_CONFIG	1
 
 #define TIMEOUT_MS 3000
+#define AFE_CMD_REGISTER_RT_PROXY	0x000100e0
+#define AFE_CMD_UNREGISTER_RT_PROXY	0x000100e1
+#define AFE_EVENT_RT_PROXY_STATUS	0x00010105
+#define AFE_RT_PROXY_STARTED		0
+#define AFE_RT_PROXY_STOPPED		1
+#define AFE_CMD_MAP_RT_PROXY		0x000100ea
+#define AFE_RSP_MAP_RT_PROXY		0x000100eb
+#define AFE_CMD_UNMAP_RT_PROXY		0x000100ec
+#define AFE_CMD_WRITE_RT_PROXY		0x000100ed
+#define AFE_CMD_READ_RT_PROXY		0x000100ee
+#define AFE_RT_PROXY_POOL_4K		3
+#define AFE_RT_PROXY_TOKEN_FLAG		BIT(31)
+#define AFE_RT_PROXY_TOKEN_PORT_MASK	GENMASK(7, 0)
+#define AFE_RT_PROXY_TOKEN_SEQ_MASK	GENMASK(30, 8)
+
 #define AFE_CMD_RESP_AVAIL	0
 #define AFE_CMD_RESP_NONE	1
 #define AFE_CLK_TOKEN		1024
@@ -379,6 +406,7 @@ struct q6afe {
 	struct aprv2_ibasic_rsp_result_t result;
 	uint32_t vote_result;
 	wait_queue_head_t wait;
+	atomic_t rt_proxy_seq;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
 };
@@ -414,6 +442,29 @@ struct afe_port_cmd_set_param_v2 {
 	u32 payload_address_lsw;
 	u32 payload_address_msw;
 	u32 mem_map_handle;
+} __packed;
+
+struct afe_port_cmd_set_param_v3 {
+	u16 port_id;
+	u16 reserved;
+	u32 payload_address_lsw;
+	u32 payload_address_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+} __packed;
+
+struct afe_port_param_data_v3 {
+	u32 module_id;
+	u16 instance_id;
+	u16 reserved;
+	u32 param_id;
+	u32 param_size;
+} __packed;
+
+struct afe_dp_index_param {
+	struct afe_port_param_data_v3 hdr;
+	u32 version;
+	u32 index;
 } __packed;
 
 struct afe_param_id_hdmi_multi_chan_audio_cfg {
@@ -604,7 +655,21 @@ struct afe_param_id_usb_audio_svc_interval {
 	u32	svc_interval;
 } __packed;
 
+struct afe_param_id_rt_proxy_cfg {
+	u32 minor_version;
+	u16 bit_width;
+	u16 interleaved;
+	u16 frame_size;
+	u16 jitter_allowance;
+	u16 low_water_mark;
+	u16 high_water_mark;
+	u32 sample_rate;
+	u16 num_channels;
+	u16 reserved;
+} __packed;
+
 union afe_port_config {
+	struct afe_param_id_rt_proxy_cfg rt_proxy_cfg;
 	struct afe_param_id_hdmi_multi_chan_audio_cfg hdmi_multi_ch;
 	struct afe_param_id_slimbus_cfg           slim_cfg;
 	struct afe_param_id_i2s_cfg	i2s_cfg;
@@ -631,7 +696,50 @@ struct afe_param_id_slot_mapping_cfg {
 	u16	ch_mapping[AFE_PORT_MAX_AUDIO_CHAN_CNT];
 } __packed;
 
+struct q6afe_rt_proxy_reply {
+	struct mutex cmd_lock;
+	spinlock_t lock;
+	struct completion done;
+	u32 token;
+	u32 command;
+	u32 status;
+	u32 handle;
+};
+
+struct afe_rt_proxy_event {
+	u16 port_id;
+	u16 event;
+} __packed;
+
+struct afe_rt_proxy_registration {
+	u16 port_id;
+	u16 reserved;
+} __packed;
+
+struct afe_rt_proxy_map {
+	u16 pool;
+	u16 regions;
+	u32 flags;
+	u32 address_lo;
+	u32 address_hi;
+	u32 bytes;
+} __packed;
+
+struct afe_rt_proxy_period {
+	u16 port_id;
+	u16 reserved;
+	u32 address_lo;
+	u32 address_hi;
+	u32 handle;
+	u32 bytes;
+} __packed;
+
+static_assert(sizeof(struct afe_rt_proxy_map) == 20);
+static_assert(sizeof(struct afe_rt_proxy_period) == 20);
+
 struct q6afe_port {
+	struct q6afe_rt_proxy_reply rt_reply;
+	bool rt_proxy_started;
 	wait_queue_head_t wait;
 	union afe_port_config port_cfg;
 	struct afe_param_id_slot_mapping_cfg *scfg;
@@ -685,6 +793,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_RX, 1, 1},
 	[SLIMBUS_6_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX,
 				SLIMBUS_6_RX, 1, 1},
+	[SLIMBUS_7_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX,
+				SLIMBUS_7_RX, 1, 1},
 	[SLIMBUS_0_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_TX,
 				SLIMBUS_0_TX, 0, 1},
 	[SLIMBUS_1_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_1_TX,
@@ -699,6 +809,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_TX, 0, 1},
 	[SLIMBUS_6_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX,
 				SLIMBUS_6_TX, 0, 1},
+	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
+				SLIMBUS_7_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -926,6 +1038,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 	[RX_CODEC_DMA_RX_7] = { AFE_PORT_ID_RX_CODEC_DMA_RX_7,
 				RX_CODEC_DMA_RX_7, 1, 1},
 	[USB_RX] = { AFE_PORT_ID_USB_RX, USB_RX, 1, 1},
+	[Q6AFE_RT_PROXY_RX] = { AFE_PORT_ID_RT_PROXY_RX, Q6AFE_RT_PROXY_RX, 1, 1 },
+	[Q6AFE_RT_PROXY_TX] = { AFE_PORT_ID_RT_PROXY_TX, Q6AFE_RT_PROXY_TX, 0, 1 },
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -961,6 +1075,80 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
+/*
+ * AFE sends a handle in a dedicated response to MAP. A basic response is
+ * sufficient for every other command, and also carries MAP failures.
+ */
+static void q6afe_rt_proxy_response(struct q6afe *afe,
+				   struct apr_resp_pkt *data)
+{
+	const struct apr_hdr *hdr = &data->hdr;
+	const struct aprv2_ibasic_rsp_result_t *basic = data->payload;
+	struct q6afe_rt_proxy_reply *reply;
+	struct q6afe_port *port;
+	unsigned long flags;
+
+	port = q6afe_find_port(afe, hdr->token & AFE_RT_PROXY_TOKEN_PORT_MASK);
+	if (!port)
+		return;
+
+	reply = &port->rt_reply;
+	spin_lock_irqsave(&reply->lock, flags);
+	if (hdr->token != reply->token)
+		goto unlock;
+
+	if (hdr->opcode == AFE_RSP_MAP_RT_PROXY &&
+	    reply->command == AFE_CMD_MAP_RT_PROXY &&
+	    data->payload_size >= sizeof(reply->handle)) {
+		memcpy(&reply->handle, data->payload, sizeof(reply->handle));
+		reply->status = 0;
+	} else if (hdr->opcode == APR_BASIC_RSP_RESULT &&
+		   data->payload_size >= sizeof(*basic) &&
+		   basic->opcode == reply->command &&
+		   (basic->status || basic->opcode != AFE_CMD_MAP_RT_PROXY)) {
+		reply->status = basic->status;
+	} else {
+		goto unlock;
+	}
+
+	reply->token = 0;
+	complete(&reply->done);
+unlock:
+	spin_unlock_irqrestore(&reply->lock, flags);
+	kref_put(&port->refcount, q6afe_port_free);
+}
+
+static void q6afe_rt_proxy_event(struct q6afe *afe, struct apr_resp_pkt *data)
+{
+	const struct afe_rt_proxy_event *status = data->payload;
+	struct q6afe_port *port;
+	int id;
+
+	if (data->payload_size < sizeof(*status))
+		return;
+
+	switch (status->port_id) {
+	case AFE_PORT_ID_RT_PROXY_RX:
+		id = Q6AFE_RT_PROXY_RX;
+		break;
+	case AFE_PORT_ID_RT_PROXY_TX:
+		id = Q6AFE_RT_PROXY_TX;
+		break;
+	default:
+		return;
+	}
+
+	if (status->event != AFE_RT_PROXY_STARTED && status->event != AFE_RT_PROXY_STOPPED)
+		return;
+
+	port = q6afe_find_port(afe, id);
+	if (!port)
+		return;
+
+	WRITE_ONCE(port->rt_proxy_started, status->event == AFE_RT_PROXY_STARTED);
+	kref_put(&port->refcount, q6afe_port_free);
+}
+
 static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
@@ -972,6 +1160,16 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	if (!data->payload_size)
 		return 0;
 
+	if (hdr->opcode == AFE_EVENT_RT_PROXY_STATUS) {
+		q6afe_rt_proxy_event(afe, data);
+		return 0;
+	}
+
+	if (hdr->token & AFE_RT_PROXY_TOKEN_FLAG) {
+		q6afe_rt_proxy_response(afe, data);
+		return 0;
+	}
+
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
 		res = data->payload;
@@ -980,7 +1178,11 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 				res->opcode, res->status);
 		}
 		switch (res->opcode) {
+		case AFE_CMD_REGISTER_RT_PROXY:
+			/* The working state is reported by AFE_EVENT_RT_PROXY_STATUS. */
+			break;
 		case AFE_PORT_CMD_SET_PARAM_V2:
+		case AFE_PORT_CMD_SET_PARAM_V3:
 		case AFE_PORT_CMD_DEVICE_STOP:
 		case AFE_PORT_CMD_DEVICE_START:
 		case AFE_SVC_CMD_SET_PARAM:
@@ -1176,6 +1378,79 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	return ret;
 }
 
+static int q6afe_dp_send_params(struct q6afe_port *port, const void *data,
+				size_t size)
+{
+	struct afe_port_cmd_set_param_v3 *params;
+	struct apr_pkt *pkt;
+	size_t packet_size = APR_HDR_SIZE + sizeof(*params) + size;
+	int ret;
+
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	pkt->hdr.pkt_size = packet_size;
+	pkt->hdr.token = port->token;
+	pkt->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
+
+	params = (void *)pkt + APR_HDR_SIZE;
+	params->port_id = port->id;
+	params->payload_size = size;
+	memcpy(params + 1, data, size);
+
+	ret = afe_apr_send_pkt(port->afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V3);
+	kfree(pkt);
+
+	return ret;
+}
+
+static int q6afe_bahamut_dp_configure(struct q6afe_port *port)
+{
+	const struct afe_dp_index_param indices[] = {
+		{
+			.hdr = {
+				.module_id = AFE_MODULE_AUDIO_DEV_INTERFACE,
+				.param_id = AFE_PARAM_ID_HDMI_DP_STREAM,
+				.param_size = 2 * sizeof(u32),
+			},
+			.version = 1,
+			.index = 0,
+		}, {
+			.hdr = {
+				.module_id = AFE_MODULE_AUDIO_DEV_INTERFACE,
+				.param_id = AFE_PARAM_ID_HDMI_DP_CTL,
+				.param_size = 2 * sizeof(u32),
+			},
+			.version = 1,
+			.index = 0,
+		},
+	};
+	struct {
+		struct afe_port_param_data_v3 hdr;
+		struct afe_param_id_hdmi_multi_chan_audio_cfg audio;
+	} __packed config = {
+		.hdr = {
+			.module_id = AFE_MODULE_AUDIO_DEV_INTERFACE,
+			.param_id = AFE_PARAM_ID_HDMI_CONFIG,
+			.param_size = sizeof(config.audio),
+		},
+		.audio = port->port_cfg.hdmi_multi_ch,
+	};
+	int ret;
+
+	/* The Xperia 5 exposes controller 0 and SST stream 0 over USB-C. */
+	ret = q6afe_dp_send_params(port, indices, sizeof(indices));
+	if (ret) {
+		dev_err(port->afe->dev, "failed to set DP stream/controller: %d\n", ret);
+		return ret;
+	}
+
+	return q6afe_dp_send_params(port, &config, sizeof(config));
+}
+
 static int q6afe_port_set_lpass_clock(struct q6afe_port *port,
 				 struct afe_clk_cfg *cfg)
 {
@@ -1338,6 +1613,9 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
 	union afe_port_config *pcfg = &port->port_cfg;
 
 	pcfg->slim_cfg.sb_cfg_minor_version = AFE_API_VERSION_SLIMBUS_CONFIG;
+	if (port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX ||
+	    port->id == AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX)
+		pcfg->slim_cfg.slimbus_dev_id = AFE_SLIMBUS_DEVICE_2;
 	pcfg->slim_cfg.sample_rate = cfg->sample_rate;
 	pcfg->slim_cfg.bit_width = cfg->bit_width;
 	pcfg->slim_cfg.num_channels = cfg->num_channels;
@@ -1478,6 +1756,183 @@ void q6afe_usb_port_prepare(struct q6afe_port *port,
 	afe_port_send_usb_params(port, cfg);
 }
 EXPORT_SYMBOL_GPL(q6afe_usb_port_prepare);
+
+int q6afe_rt_proxy_configure(struct q6afe_port *port, unsigned int rate,
+			    unsigned int channels, unsigned int period_bytes)
+{
+	if (port->cfg_type != AFE_PARAM_ID_RT_PROXY_CONFIG)
+		return -EINVAL;
+
+	if (rate != 8000 && rate != 16000 && rate != 48000)
+		return -EINVAL;
+
+	if (!channels || channels > AFE_PORT_MAX_AUDIO_CHAN_CNT ||
+	    !period_bytes || period_bytes > U16_MAX ||
+	    period_bytes % (channels * sizeof(s16)))
+		return -EINVAL;
+
+	port->port_cfg.rt_proxy_cfg = (struct afe_param_id_rt_proxy_cfg) {
+		.minor_version = AFE_API_VERSION_RT_PROXY_CONFIG,
+		.bit_width = 16,
+		.interleaved = 1,
+		.frame_size = period_bytes,
+		.jitter_allowance = period_bytes / 2,
+		.sample_rate = rate,
+		.num_channels = channels,
+	};
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_configure);
+
+static int q6afe_rt_proxy_command(struct q6afe_port *port, u32 command,
+				 const void *payload, size_t bytes, u32 *handle)
+{
+	struct q6afe_rt_proxy_reply *reply = &port->rt_reply;
+	struct q6afe *afe = port->afe;
+	struct {
+		struct apr_hdr hdr;
+		u8 payload[sizeof(struct afe_rt_proxy_map)];
+	} packet = {};
+	unsigned long flags;
+	u32 seq, status = 0;
+	int ret;
+
+	if (port->cfg_type != AFE_PARAM_ID_RT_PROXY_CONFIG)
+		return -EINVAL;
+
+	packet.hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
+	packet.hdr.pkt_size = sizeof(packet.hdr) + bytes;
+	packet.hdr.opcode = command;
+	memcpy(packet.payload, payload, bytes);
+
+	mutex_lock(&reply->cmd_lock);
+	seq = atomic_inc_return(&afe->rt_proxy_seq);
+	packet.hdr.token = AFE_RT_PROXY_TOKEN_FLAG | port->token |
+			   ((seq << 8) & AFE_RT_PROXY_TOKEN_SEQ_MASK);
+	spin_lock_irqsave(&reply->lock, flags);
+	reinit_completion(&reply->done);
+	reply->command = command;
+	reply->token = packet.hdr.token;
+	spin_unlock_irqrestore(&reply->lock, flags);
+
+	ret = apr_send_pkt(afe->apr, (struct apr_pkt *)&packet);
+	if (ret >= 0) {
+		ret = 0;
+		if (!wait_for_completion_timeout(&reply->done, msecs_to_jiffies(TIMEOUT_MS)))
+			ret = -ETIMEDOUT;
+	}
+	spin_lock_irqsave(&reply->lock, flags);
+	reply->token = 0;
+	if (!ret) {
+		status = reply->status;
+		if (status)
+			ret = status == ADSP_ENOTREADY ? -EAGAIN : -EREMOTEIO;
+	}
+	if (!ret && handle)
+		*handle = reply->handle;
+	spin_unlock_irqrestore(&reply->lock, flags);
+	mutex_unlock(&reply->cmd_lock);
+
+	if (ret && ret != -EAGAIN)
+		dev_warn_ratelimited(afe->dev,
+				     "RT proxy port 0x%x command 0x%x status 0x%x (%d)\n",
+				     port->id, command, status, ret);
+
+	return ret;
+}
+
+int q6afe_rt_proxy_register(struct q6afe_port *port)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct afe_rt_proxy_registration client;
+	} packet = {
+		.hdr = {
+			.hdr_field = APR_SEQ_CMD_HDR_FIELD,
+			.pkt_size = sizeof(packet),
+			.src_port = 1,
+			.dest_port = 1,
+			.opcode = AFE_CMD_REGISTER_RT_PROXY,
+		},
+		.client.port_id = port->id,
+	};
+	int ret;
+
+	if (port->cfg_type != AFE_PARAM_ID_RT_PROXY_CONFIG)
+		return -EINVAL;
+
+	WRITE_ONCE(port->rt_proxy_started, false);
+	ret = apr_send_pkt(port->afe->apr, (struct apr_pkt *)&packet);
+
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_register);
+
+int q6afe_rt_proxy_unregister(struct q6afe_port *port)
+{
+	const struct afe_rt_proxy_registration client = { .port_id = port->id };
+
+	WRITE_ONCE(port->rt_proxy_started, false);
+
+	return q6afe_rt_proxy_command(port, AFE_CMD_UNREGISTER_RT_PROXY,
+				      &client, sizeof(client), NULL);
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_unregister);
+
+int q6afe_rt_proxy_map(struct q6afe_port *port, dma_addr_t address,
+		       u32 bytes, u32 *handle)
+{
+	struct afe_rt_proxy_map region = {
+		.pool = AFE_RT_PROXY_POOL_4K,
+		.regions = 1,
+		.address_lo = lower_32_bits(address),
+		.address_hi = upper_32_bits(address),
+		.bytes = bytes,
+	};
+
+	/* A DSP mapping may cover only the caller's allocated DMA region. */
+	if (!handle || !bytes || !IS_ALIGNED(bytes, SZ_4K) ||
+	    !IS_ALIGNED(address, SZ_4K))
+		return -EINVAL;
+
+	return q6afe_rt_proxy_command(port, AFE_CMD_MAP_RT_PROXY,
+				      &region, sizeof(region), handle);
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_map);
+
+int q6afe_rt_proxy_unmap(struct q6afe_port *port, u32 handle)
+{
+	return q6afe_rt_proxy_command(port, AFE_CMD_UNMAP_RT_PROXY,
+				      &handle, sizeof(handle), NULL);
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_unmap);
+
+int q6afe_rt_proxy_transfer(struct q6afe_port *port, dma_addr_t address, u32 handle)
+{
+	const struct afe_param_id_rt_proxy_cfg *cfg = &port->port_cfg.rt_proxy_cfg;
+	struct afe_rt_proxy_period period = {
+		.port_id = port->id,
+		.address_lo = lower_32_bits(address),
+		.address_hi = upper_32_bits(address),
+		.handle = handle,
+		.bytes = cfg->frame_size,
+	};
+	u32 command;
+
+	if (port->cfg_type != AFE_PARAM_ID_RT_PROXY_CONFIG || !period.bytes)
+		return -EINVAL;
+
+	if (!READ_ONCE(port->rt_proxy_started))
+		return -EAGAIN;
+
+	/* RX carries downlink samples to the host. TX accepts uplink samples. */
+	command = port->id == AFE_PORT_ID_RT_PROXY_RX ?
+		  AFE_CMD_READ_RT_PROXY : AFE_CMD_WRITE_RT_PROXY;
+
+	return q6afe_rt_proxy_command(port, command, &period, sizeof(period), NULL);
+}
+EXPORT_SYMBOL_GPL(q6afe_rt_proxy_transfer);
 
 /**
  * q6afe_hdmi_port_prepare() - Prepare hdmi afe port.
@@ -1682,9 +2137,13 @@ int q6afe_port_start(struct q6afe_port *port)
 	int pkt_size;
 	void *p;
 
-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+	if (port_id == AFE_PORT_ID_HDMI_OVER_DP_RX &&
+	    of_machine_is_compatible("sony,bahamut-generic"))
+		ret = q6afe_bahamut_dp_configure(port);
+	else
+		ret = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(port->port_cfg));
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1774,6 +2233,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_1_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_RX:
@@ -1781,6 +2241,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 
@@ -1802,6 +2263,10 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_WSA_CODEC_DMA_RX_0 ... AFE_PORT_ID_RX_CODEC_DMA_RX_7:
 		cfg_type = AFE_PARAM_ID_CODEC_DMA_CONFIG;
 		break;
+	case AFE_PORT_ID_RT_PROXY_RX:
+	case AFE_PORT_ID_RT_PROXY_TX:
+		cfg_type = AFE_PARAM_ID_RT_PROXY_CONFIG;
+		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
 		break;
@@ -1815,6 +2280,9 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		return ERR_PTR(-ENOMEM);
 
 	init_waitqueue_head(&port->wait);
+	mutex_init(&port->rt_reply.cmd_lock);
+	spin_lock_init(&port->rt_reply.lock);
+	init_completion(&port->rt_reply.done);
 
 	port->token = id;
 	port->id = port_id;

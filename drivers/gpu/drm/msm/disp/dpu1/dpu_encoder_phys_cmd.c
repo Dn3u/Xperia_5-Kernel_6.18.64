@@ -560,7 +560,9 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
 			phys_enc->hw_pp->ops.disable_tearcheck(phys_enc->hw_pp);
 	}
 
-	if (phys_enc->hw_intf->ops.bind_pingpong_blk) {
+	if (phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver >= 5) {
+		dpu_encoder_helper_phys_cleanup(phys_enc);
+	} else if (phys_enc->hw_intf->ops.bind_pingpong_blk) {
 		phys_enc->hw_intf->ops.bind_pingpong_blk(
 				phys_enc->hw_intf,
 				PINGPONG_NONE);

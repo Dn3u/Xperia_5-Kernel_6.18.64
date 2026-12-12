@@ -76,6 +76,7 @@
 	{ mix_name, "SLIMBUS_4_TX", "SLIMBUS_4_TX" },		\
 	{ mix_name, "SLIMBUS_5_TX", "SLIMBUS_5_TX" },		\
 	{ mix_name, "SLIMBUS_6_TX", "SLIMBUS_6_TX" },		\
+	{ mix_name, "SLIMBUS_7_TX", "SLIMBUS_7_TX" },		\
 	{ mix_name, "PRIMARY_TDM_TX_0", "PRIMARY_TDM_TX_0"},	\
 	{ mix_name, "PRIMARY_TDM_TX_1", "PRIMARY_TDM_TX_1"},	\
 	{ mix_name, "PRIMARY_TDM_TX_2", "PRIMARY_TDM_TX_2"},	\
@@ -164,6 +165,9 @@
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("SLIMBUS_6_TX", SLIMBUS_6_TX,			\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("SLIMBUS_7_TX", SLIMBUS_7_TX,			\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("PRIMARY_TDM_TX_0", PRIMARY_TDM_TX_0,		\
@@ -324,6 +328,7 @@
 		msm_routing_put_audio_mixer),
 
 struct session_data {
+	bool fixed_route;
 	int state;
 	int port_id;
 	int path_type;
@@ -423,6 +428,29 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_open);
 
+int q6routing_mono_to_left(unsigned int stream_id)
+{
+	struct session_data *session;
+	unsigned int idx;
+	int ret = -EINVAL;
+
+	if (!routing_data || !stream_id || stream_id > MAX_SESSIONS)
+		return -EINVAL;
+
+	mutex_lock(&routing_data->lock);
+	session = &routing_data->sessions[stream_id - 1];
+	if (session->path_type == ADM_PATH_PLAYBACK) {
+		for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
+			ret = q6adm_mono_to_left(session->copps[idx], stream_id);
+			if (ret)
+				break;
+		}
+	}
+	mutex_unlock(&routing_data->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6routing_mono_to_left);
+
 static struct session_data *get_session_from_id(struct msm_routing_data *data,
 						int fedai_id)
 {
@@ -499,6 +527,10 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	int session_id = mc->shift;
 	struct session_data *session = &data->sessions[session_id];
 
+	if (session->fixed_route)
+		return !!ucontrol->value.integer.value[0] ==
+		       (session->port_id == be_id) ? 0 : -EPERM;
+
 	if (ucontrol->value.integer.value[0]) {
 		if (session->port_id == be_id)
 			return 0;
@@ -560,6 +592,8 @@ static const struct snd_kcontrol_new slimbus_5_rx_mixer_controls[] = {
 
 static const struct snd_kcontrol_new slimbus_6_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_6_RX) };
+static const struct snd_kcontrol_new slimbus_7_rx_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(SLIMBUS_7_RX) };
 
 static const struct snd_kcontrol_new pri_tdm_rx_0_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(PRIMARY_TDM_RX_0) };
@@ -767,6 +801,9 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_MIXER("SLIMBUS_6_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   slimbus_6_rx_mixer_controls,
 			   ARRAY_SIZE(slimbus_6_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("SLIMBUS_7_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
+			   slimbus_7_rx_mixer_controls,
+			   ARRAY_SIZE(slimbus_7_rx_mixer_controls)),
 	SND_SOC_DAPM_MIXER("PRI_MI2S_RX Audio Mixer", SND_SOC_NOPM, 0, 0,
 			   primary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(primary_mi2s_rx_mixer_controls)),
@@ -969,6 +1006,7 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_4_RX Audio Mixer", "SLIMBUS_4_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_5_RX Audio Mixer", "SLIMBUS_5_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_6_RX Audio Mixer", "SLIMBUS_6_RX"),
+	Q6ROUTING_RX_DAPM_ROUTE("SLIMBUS_7_RX Audio Mixer", "SLIMBUS_7_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("QUAT_MI2S_RX Audio Mixer", "QUAT_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("QUIN_MI2S_RX Audio Mixer", "QUIN_MI2S_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("TERT_MI2S_RX Audio Mixer", "TERT_MI2S_RX"),
@@ -1093,11 +1131,38 @@ static int routing_hw_params(struct snd_soc_component *component,
 	return 0;
 }
 
+int q6routing_set_fixed_route(struct snd_soc_pcm_runtime *rtd,
+				 unsigned int fe_id, unsigned int be_id,
+				 const struct snd_soc_dapm_route *route)
+{
+	struct snd_soc_component *component;
+	struct msm_routing_data *data;
+	int ret;
+
+	component = snd_soc_rtdcom_lookup(rtd, DRV_NAME);
+	if (!component || fe_id >= MAX_SESSIONS ||
+	    be_id >= AFE_MAX_PORTS)
+		return -EINVAL;
+
+	data = dev_get_drvdata(component->dev);
+	ret = snd_soc_dapm_add_routes(snd_soc_component_to_dapm(component),
+				     route, 1);
+	if (ret)
+		return ret;
+
+	data->sessions[fe_id].port_id = be_id;
+	data->sessions[fe_id].fixed_route = true;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6routing_set_fixed_route);
+
 static int msm_routing_probe(struct snd_soc_component *c)
 {
 	int i;
 
 	for (i = 0; i < MAX_SESSIONS; i++) {
+		routing_data->sessions[i].fixed_route = false;
 		routing_data->sessions[i].port_id = -1;
 		routing_data->sessions[i].fedai_id = -1;
 	}
@@ -1121,6 +1186,9 @@ static int q6routing_reg_write(struct snd_soc_component *component,
 
 static const struct snd_soc_component_driver msm_soc_routing_component = {
 	.probe = msm_routing_probe,
+	/* Routes cross into widgets created by the Q6ASM component. */
+	.probe_order = SND_SOC_COMP_ORDER_LATE,
+	.remove_order = SND_SOC_COMP_ORDER_EARLY,
 	.name = DRV_NAME,
 	.hw_params = routing_hw_params,
 	.dapm_widgets = msm_qdsp6_widgets,

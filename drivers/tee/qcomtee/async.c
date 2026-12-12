@@ -111,6 +111,9 @@ static size_t async_release(struct qcomtee_object_invoke_ctx *oic,
 	int i;
 
 	msg = (struct qcomtee_async_release_msg *)async_msg;
+	if (size < sizeof(*msg) ||
+	    msg->counts > (size - sizeof(*msg)) / sizeof(*msg->object_ids))
+		return 0;
 
 	for (i = 0; i < msg->counts; i++) {
 		object = qcomtee_idx_erase(oic, msg->object_ids[i]);
@@ -123,11 +126,13 @@ static size_t async_release(struct qcomtee_object_invoke_ctx *oic,
 /**
  * qcomtee_fetch_async_reqs() - Fetch and process asynchronous messages.
  * @oic: context used for the current invocation.
+ * @callback_response: data submitted for the final callback, if any.
  *
  * Calls handlers to process the requested operations in the async message.
  * Currently, only supports async release requests.
  */
-void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic)
+void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic,
+			      const void *callback_response)
 {
 	struct qcomtee_async_msg_hdr *async_msg;
 	struct qcomtee_buffer async_buffer;
@@ -136,7 +141,8 @@ void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic)
 
 	qcomtee_get_async_buffer(oic, &async_buffer);
 
-	while (async_buffer.size - used > QCOMTEE_ASYNC_MSG_ZERO) {
+	while (used < async_buffer.size &&
+	       async_buffer.size - used > QCOMTEE_ASYNC_MSG_ZERO) {
 		async_msg = (struct qcomtee_async_msg_hdr *)(async_buffer.addr +
 							     used);
 		/*
@@ -149,6 +155,17 @@ void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic)
 		major_ver = QCOMTEE_ASYNC_VERSION_MAJOR(async_msg->version);
 		/* Major version mismatch is a compatibility break. */
 		if (major_ver != QCOMTEE_ASYNC_VERSION_CURRENT_MAJOR) {
+			/*
+			 * Some firmware overwrites only the beginning of the
+			 * callback buffer with the final asynchronous records.
+			 * An untouched suffix after a valid record is not a
+			 * new message.
+			 */
+			if (used && callback_response &&
+			    !memcmp(callback_response + used, async_msg,
+				    async_buffer.size - used))
+				goto out;
+
 			pr_err("Async message version mismatch (%u != %u)\n",
 			       major_ver, QCOMTEE_ASYNC_VERSION_CURRENT_MAJOR);
 

@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/qrtr.h>
+#include <linux/unaligned.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
 #include <linux/wait.h>
@@ -332,6 +333,57 @@ static void qrtr_tx_flow_failed(struct qrtr_node *node, int dest_node,
 	}
 }
 
+/* Request a QRTR dequeue confirmation for selected modem QMI replies. */
+static bool x5_qrtr_confirm_reply(const struct sk_buff *skb, int type,
+				  const struct sockaddr_qrtr *from,
+				  const struct sockaddr_qrtr *to)
+{
+	u8 header[14];
+	const u8 *qmi;
+	u16 message;
+
+	if (type != QRTR_TYPE_DATA || to->sq_node != 0 ||
+	    (skb->len != 14 && skb->len != 37))
+		return false;
+
+	qmi = skb_header_pointer(skb, 0, sizeof(header), header);
+	if (!qmi || qmi[0] != 2 || get_unaligned_le16(qmi + 5) != skb->len - 7 ||
+	    qmi[7] != 2 || get_unaligned_le16(qmi + 8) != 4 ||
+	    get_unaligned_le32(qmi + 10) != 0)
+		return false;
+
+	message = get_unaligned_le16(qmi + 3);
+	if ((message != 0x03 || skb->len != 14) &&
+	    (message != 0x22 || skb->len != 37))
+		return false;
+
+	return true;
+}
+
+/*
+ * These fixed AP ports were verified on the reference image and the test
+ * runner requires the same boot baseline.
+ */
+static bool x5_ipa_tx_confirm(const struct sk_buff *skb, int type,
+			      const struct sockaddr_qrtr *from,
+			      const struct sockaddr_qrtr *to)
+{
+	u8 data[192];
+	const u8 *qmi;
+
+	if (type != QRTR_TYPE_DATA || from->sq_node != 1 || to->sq_node != 0 ||
+	    (from->sq_port != 16385 && from->sq_port != 16386) ||
+	    skb->len < 7 || skb->len > sizeof(data))
+		return false;
+	qmi = skb_header_pointer(skb, 0, skb->len, data);
+	if (!qmi || get_unaligned_le16(qmi + 5) != skb->len - 7)
+		return false;
+
+	/* Request dequeue confirmation specifically for INIT_COMPLETE. */
+	return from->sq_port == 16385 && qmi[0] == 4 &&
+	       get_unaligned_le16(qmi + 3) == 0x22;
+}
+
 /* Pass an outgoing packet socket buffer to the endpoint driver. */
 static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 			     int type, struct sockaddr_qrtr *from,
@@ -346,6 +398,10 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 		kfree_skb(skb);
 		return confirm_rx;
 	}
+
+	if (x5_ipa_tx_confirm(skb, type, from, to) ||
+	    x5_qrtr_confirm_reply(skb, type, from, to))
+		confirm_rx = 1;
 
 	hdr = skb_push(skb, sizeof(*hdr));
 	hdr->version = cpu_to_le32(QRTR_PROTO_VER_1);

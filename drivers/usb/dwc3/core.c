@@ -12,6 +12,7 @@
 #include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
@@ -1081,6 +1082,14 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	 */
 	if (power_opt != DWC3_GHWPARAMS1_EN_PWROPT_NO &&
 	    hw_mode != DWC3_GHWPARAMS0_MODE_GADGET && DWC3_VER_IS(DWC31, 200A))
+		reg |= DWC3_GCTL_DSBLCLKGTNG;
+
+	/*
+	 * The Xperia 5 requests an ungated core in its board description.
+	 * Keep it ungated across the switch from UTMI to the QMP PIPE clock.
+	 */
+	if (dwc->glue_ops && dwc->glue_ops->prepare_gadget &&
+	    device_property_read_bool(dwc->dev, "snps,disable-clk-gating"))
 		reg |= DWC3_GCTL_DSBLCLKGTNG;
 
 	/* check if current dwc3 is on simulation board */
@@ -2171,16 +2180,31 @@ static int dwc3_get_num_ports(struct dwc3 *dwc)
 
 static void dwc3_vbus_draw_work(struct work_struct *work)
 {
-	struct dwc3 *dwc = container_of(work, struct dwc3, vbus_draw_work);
-	union power_supply_propval val = {0};
+	struct dwc3 *dwc = container_of(to_delayed_work(work), struct dwc3,
+					vbus_draw_work);
+	struct power_supply *psy = dwc->usb_psy;
+	union power_supply_propval val;
+	unsigned int ma;
 	int ret;
 
-	val.intval = 1000 * (dwc->current_limit);
-	ret = power_supply_set_property(dwc->usb_psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
+	if (!psy)
+		psy = power_supply_get_by_name(dwc->usb_psy_name);
+	if (!psy) {
+		if (time_before(jiffies, READ_ONCE(dwc->vbus_draw_deadline)))
+			queue_delayed_work(system_wq, &dwc->vbus_draw_work,
+					   msecs_to_jiffies(100));
+		return;
+	}
+
+	ma = READ_ONCE(dwc->current_limit);
+	val.intval = 1000 * ma;
+	ret = power_supply_set_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
+	if (!dwc->usb_psy)
+		power_supply_put(psy);
 
 	if (ret < 0)
-		dev_dbg(dwc->dev, "Error (%d) setting vbus draw (%d mA)\n",
-			ret, dwc->current_limit);
+		dev_dbg(dwc->dev, "Error (%d) setting vbus draw (%u mA)\n",
+			ret, ma);
 }
 
 static struct power_supply *dwc3_get_usb_power_supply(struct dwc3 *dwc)
@@ -2193,11 +2217,21 @@ static struct power_supply *dwc3_get_usb_power_supply(struct dwc3 *dwc)
 	if (ret < 0)
 		return NULL;
 
+	/*
+	 * A Type-C supplier may need the controller's USB role switch before
+	 * it can register its power supply. Resolve it in the draw work.
+	 */
+	if (device_property_read_bool(dwc->dev, "usb-role-switch")) {
+		dwc->usb_psy_name = usb_psy_name;
+		INIT_DELAYED_WORK(&dwc->vbus_draw_work, dwc3_vbus_draw_work);
+		return NULL;
+	}
+
 	usb_psy = power_supply_get_by_name(usb_psy_name);
 	if (!usb_psy)
 		return ERR_PTR(-EPROBE_DEFER);
 
-	INIT_WORK(&dwc->vbus_draw_work, dwc3_vbus_draw_work);
+	INIT_DELAYED_WORK(&dwc->vbus_draw_work, dwc3_vbus_draw_work);
 	return usb_psy;
 }
 
@@ -2366,6 +2400,8 @@ err_disable_clks:
 err_assert_reset:
 	reset_control_assert(dwc->reset);
 err_put_psy:
+	if (dwc->usb_psy || dwc->usb_psy_name)
+		cancel_delayed_work_sync(&dwc->vbus_draw_work);
 	if (dwc->usb_psy)
 		power_supply_put(dwc->usb_psy);
 
@@ -2390,7 +2426,9 @@ static int dwc3_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dwc->dev = &pdev->dev;
-	dwc->glue_ops = NULL;
+	if (pdev->dev.parent &&
+	    device_property_read_bool(pdev->dev.parent, "qcom,late-superspeed"))
+		dwc->glue_ops = dev_get_platdata(&pdev->dev);
 
 	probe_data.dwc = dwc;
 	probe_data.res = res;
@@ -2421,10 +2459,10 @@ void dwc3_core_remove(struct dwc3 *dwc)
 
 	dwc3_free_event_buffers(dwc);
 
-	if (dwc->usb_psy) {
-		cancel_work_sync(&dwc->vbus_draw_work);
+	if (dwc->usb_psy || dwc->usb_psy_name)
+		cancel_delayed_work_sync(&dwc->vbus_draw_work);
+	if (dwc->usb_psy)
 		power_supply_put(dwc->usb_psy);
-	}
 }
 EXPORT_SYMBOL_GPL(dwc3_core_remove);
 

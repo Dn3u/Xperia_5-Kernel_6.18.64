@@ -587,10 +587,21 @@ int snd_soc_pcm_dai_new(struct snd_soc_pcm_runtime *rtd)
 int snd_soc_pcm_dai_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	int cpus = rtd->dai_link->num_cpus;
+	int codecs = rtd->dai_link->num_codecs;
 	struct snd_soc_dai *dai;
 	int i, ret;
 
-	for_each_rtd_dais(rtd, i, dai) {
+	for (i = 0; i < cpus + codecs; i++) {
+		int index = i;
+
+		if (rtd->dai_link->prepare_codec_first)
+			index = i < codecs ? cpus + i : i - codecs;
+
+		dai = rtd->dais[index];
+		if (!dai)
+			break;
+
 		ret = snd_soc_dai_prepare(dai, substream);
 		if (ret < 0)
 			return ret;

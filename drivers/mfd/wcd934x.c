@@ -86,6 +86,8 @@ static bool wcd934x_is_volatile_register(struct device *dev, unsigned int reg)
 	case WCD934X_ANA_MBHC_RESULT_3:
 	case WCD934X_ANA_MBHC_RESULT_2:
 	case WCD934X_ANA_MBHC_RESULT_1:
+	case WCD934X_MBHC_NEW_FSM_STATUS:
+	case WCD934X_MBHC_NEW_ADC_RESULT:
 	case WCD934X_ANA_MBHC_MECH:
 	case WCD934X_ANA_MBHC_ELECT:
 	case WCD934X_ANA_MBHC_ZDET:
@@ -154,6 +156,19 @@ static int wcd934x_bring_up(struct wcd934x_ddata *ddata)
 	return 0;
 }
 
+static void wcd934x_slim_status_down(struct wcd934x_ddata *ddata)
+{
+	mfd_remove_devices(ddata->dev);
+	if (ddata->irq_data) {
+		devm_regmap_del_irq_chip(ddata->dev, ddata->irq, ddata->irq_data);
+		ddata->irq_data = NULL;
+	}
+	if (ddata->regmap) {
+		regmap_exit(ddata->regmap);
+		ddata->regmap = NULL;
+	}
+}
+
 static int wcd934x_slim_status_up(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
@@ -162,16 +177,21 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 
 	ddata = dev_get_drvdata(dev);
 
+	if (ddata->regmap)
+		return 0;
+
 	ddata->regmap = regmap_init_slimbus(sdev, &wcd934x_regmap_config);
 	if (IS_ERR(ddata->regmap)) {
 		dev_err(dev, "Error allocating slim regmap\n");
-		return PTR_ERR(ddata->regmap);
+		ret = PTR_ERR(ddata->regmap);
+		ddata->regmap = NULL;
+		return ret;
 	}
 
 	ret = wcd934x_bring_up(ddata);
 	if (ret) {
 		dev_err(dev, "Failed to bring up WCD934X: err = %d\n", ret);
-		return ret;
+		goto err_teardown;
 	}
 
 	ret = devm_regmap_add_irq_chip(dev, ddata->regmap, ddata->irq,
@@ -180,7 +200,7 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 				       &ddata->irq_data);
 	if (ret) {
 		dev_err(dev, "Failed to add IRQ chip: err = %d\n", ret);
-		return ret;
+		goto err_teardown;
 	}
 
 	ret = mfd_add_devices(dev, PLATFORM_DEVID_AUTO, wcd934x_devices,
@@ -188,9 +208,13 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 	if (ret) {
 		dev_err(dev, "Failed to add child devices: err = %d\n",
 			ret);
-		return ret;
+		goto err_teardown;
 	}
 
+	return 0;
+
+err_teardown:
+	wcd934x_slim_status_down(ddata);
 	return ret;
 }
 
@@ -201,7 +225,7 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 	case SLIM_DEVICE_STATUS_UP:
 		return wcd934x_slim_status_up(sdev);
 	case SLIM_DEVICE_STATUS_DOWN:
-		mfd_remove_devices(&sdev->dev);
+		wcd934x_slim_status_down(dev_get_drvdata(&sdev->dev));
 		break;
 	default:
 		return -EINVAL;
@@ -281,8 +305,8 @@ static void wcd934x_slim_remove(struct slim_device *sdev)
 {
 	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
 
+	wcd934x_slim_status_down(ddata);
 	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
-	mfd_remove_devices(&sdev->dev);
 }
 
 static const struct slim_device_id wcd934x_slim_id[] = {

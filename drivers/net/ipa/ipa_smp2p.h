@@ -46,5 +46,7 @@ void ipa_smp2p_irq_disable_setup(struct ipa *ipa);
  * for managing this notification.
  */
 void ipa_smp2p_notify_reset(struct ipa *ipa);
+void ipa_smp2p_advertise_clock(struct ipa *ipa);
+void ipa_smp2p_clear_advertised_clock(struct ipa *ipa);
 
 #endif /* _IPA_SMP2P_H_ */

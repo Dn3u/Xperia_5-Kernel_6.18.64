@@ -1985,8 +1985,8 @@ static int gsi_irq_setup(struct gsi *gsi)
 	reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK);
 	iowrite32(0, gsi->virt + reg_offset(reg));
 
-	/* The inter-EE interrupts are not supported for IPA v3.0-v3.1 */
-	if (gsi->version > IPA_VERSION_3_1) {
+	/* The IPA v4.1 GSI layout does not define these mask registers. */
+	if (gsi->version >= IPA_VERSION_3_5 && gsi->version != IPA_VERSION_4_1) {
 		reg = gsi_reg(gsi, INTER_EE_SRC_CH_IRQ_MSK);
 		iowrite32(0, gsi->virt + reg_offset(reg));
 

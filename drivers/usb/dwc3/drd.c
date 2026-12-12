@@ -464,6 +464,22 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	if (dwc->glue_ops && dwc->glue_ops->prepare_gadget) {
+		bool attached = role == USB_ROLE_DEVICE;
+		int ret = 0;
+
+		mutex_lock(&dwc->mutex);
+		WRITE_ONCE(dwc->gadget_vbus, attached);
+		if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE && dwc->gadget) {
+			usb_udc_vbus_handler(dwc->gadget, attached);
+			if (!attached)
+				ret = usb_gadget_disconnect(dwc->gadget);
+		}
+		mutex_unlock(&dwc->mutex);
+		if (ret)
+			return ret;
+	}
+
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
 	return 0;

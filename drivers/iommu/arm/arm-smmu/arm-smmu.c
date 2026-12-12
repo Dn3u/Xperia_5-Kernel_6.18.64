@@ -672,6 +672,8 @@ static int arm_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_domain,
 	return __arm_smmu_alloc_bitmap(smmu->context_map, start, smmu->num_context_banks);
 }
 
+#include "arm-smmu-bahamut-iris-arp.h"
+
 static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 					struct arm_smmu_device *smmu,
 					struct device *dev)
@@ -822,11 +824,20 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	if (smmu_domain->pgtbl_quirks)
 		pgtbl_cfg.quirks |= smmu_domain->pgtbl_quirks;
 
+	ret = test_configure_tables(smmu_domain, &pgtbl_cfg, fmt);
+	if (ret)
+		goto out_clear_smmu;
+	if (smmu_domain == READ_ONCE(test_domain))
+		ias = pgtbl_cfg.ias;
+
 	pgtbl_ops = alloc_io_pgtable_ops(fmt, &pgtbl_cfg, smmu_domain);
 	if (!pgtbl_ops) {
 		ret = -ENOMEM;
 		goto out_clear_smmu;
 	}
+
+	if (smmu_domain == READ_ONCE(test_domain))
+		context_live = true;
 
 	/* Update the domain's page sizes to reflect the page table format */
 	domain->pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
@@ -905,12 +916,21 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	smmu->cbs[cfg->cbndx].cfg = NULL;
 	arm_smmu_write_context_bank(smmu, cfg->cbndx);
 
+	if (smmu_domain == READ_ONCE(test_domain) &&
+	    (arm_smmu_cb_read(smmu, cfg->cbndx, ARM_SMMU_CB_SCTLR) & ARM_SMMU_SCTLR_M)) {
+		pr_err("x5-persist-smmu: context still enabled, retaining page tables\n");
+		arm_smmu_rpm_put(smmu);
+		return;
+	}
+
 	if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
 		irq = smmu->irqs[cfg->irptndx];
 		devm_free_irq(smmu->dev, irq, smmu_domain);
 	}
 
 	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
+	if (smmu_domain == READ_ONCE(test_domain))
+		context_live = false;
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
 
 	arm_smmu_rpm_put(smmu);
@@ -947,6 +967,8 @@ static void arm_smmu_domain_free(struct iommu_domain *domain)
 	 * already been detached.
 	 */
 	arm_smmu_destroy_domain_context(smmu_domain);
+	if (smmu_domain == READ_ONCE(test_domain) && context_live)
+		return;
 	kfree(smmu_domain);
 }
 
@@ -1165,6 +1187,49 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	}
 }
 
+/*
+ * The Bahamut bootloader may still be scanning its reserved framebuffer
+ * when MSM attaches a private domain. Install the firmware's direct
+ * mapping before programming the stream, without granting write access.
+ */
+static int arm_smmu_map_boot_scanout(struct arm_smmu_domain *smmu_domain,
+				     struct device *dev)
+{
+	struct iommu_domain *domain = &smmu_domain->domain;
+	struct iommu_resv_region *region;
+	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
+	LIST_HEAD(regions);
+	int ret = -ENOENT;
+
+	if (domain->type != IOMMU_DOMAIN_UNMANAGED ||
+	    !of_machine_is_compatible("sony,bahamut-generic") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm8150-mdss") ||
+	    !of_property_present(dev->of_node, "memory-region"))
+		return 0;
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		unsigned long start = region->start;
+		phys_addr_t end = start + region->length - 1;
+
+		if (region->type != IOMMU_RESV_DIRECT)
+			continue;
+
+		/* Retain the mapping if this paging domain is reattached. */
+		if (ops->iova_to_phys(ops, start) == start &&
+		    ops->iova_to_phys(ops, end) == end) {
+			ret = 0;
+			break;
+		}
+
+		ret = iommu_map(domain, start, start, region->length,
+				IOMMU_READ | (region->prot & IOMMU_CACHE), GFP_KERNEL);
+		break;
+	}
+	iommu_put_resv_regions(dev, &regions);
+	return ret;
+}
+
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 			       struct iommu_domain *old)
 {
@@ -1204,6 +1269,10 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 		ret = -EINVAL;
 		goto rpm_put;
 	}
+
+	ret = arm_smmu_map_boot_scanout(smmu_domain, dev);
+	if (ret)
+		goto rpm_put;
 
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
@@ -2381,6 +2450,14 @@ static int __init arm_smmu_init(void)
 	return ret;
 }
 module_init(arm_smmu_init);
+
+static int __init arm_smmu_persist_test_init(void)
+{
+	if (!of_machine_is_compatible("sony,bahamut-generic"))
+		return 0;
+	return platform_driver_register(&test_platform_driver);
+}
+late_initcall(arm_smmu_persist_test_init);
 
 static void __exit arm_smmu_exit(void)
 {

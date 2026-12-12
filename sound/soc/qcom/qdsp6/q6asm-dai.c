@@ -77,6 +77,7 @@ struct q6asm_dai_rtd {
 };
 
 struct q6asm_dai_data {
+	unsigned long mono_left;
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
@@ -291,6 +292,14 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 				prtd->audio_client, prtd->stream_id,
 				runtime->rate, runtime->channels, NULL,
 				prtd->bits_per_sample);
+		if (!ret && runtime->channels == 1 &&
+		    test_bit(snd_soc_rtd_to_cpu(soc_prtd, 0)->id, &pdata->mono_left)) {
+			ret = q6routing_mono_to_left(prtd->session_id);
+			if (ret) {
+				q6routing_stream_close(soc_prtd->dai_link->id, substream->stream);
+				goto routing_err;
+			}
+		}
 	} else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		ret = q6asm_enc_cfg_blk_pcm_format_support(prtd->audio_client,
 							   prtd->stream_id,
@@ -1240,6 +1249,18 @@ static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {
 static const struct snd_soc_dai_ops q6asm_dai_ops = {
 	.compress_new = snd_soc_new_compress,
 };
+
+int q6asm_dai_set_mono_left(struct snd_soc_dai *dai)
+{
+	struct q6asm_dai_data *data = snd_soc_component_get_drvdata(dai->component);
+
+	if (dai->id < 0 || dai->id >= MAX_SESSIONS)
+		return -EINVAL;
+
+	set_bit(dai->id, &data->mono_left);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6asm_dai_set_mono_left);
 
 static int of_q6asm_parse_dai_data(struct device *dev,
 				    struct q6asm_dai_data *pdata)

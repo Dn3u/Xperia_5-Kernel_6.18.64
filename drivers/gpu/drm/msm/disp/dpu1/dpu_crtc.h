@@ -187,6 +187,12 @@ struct dpu_crtc {
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
 
+enum dpu_panel_color_mode {
+	DPU_PANEL_COLOR_DEFAULT,
+	DPU_PANEL_COLOR_WCG_SDR,
+	DPU_PANEL_COLOR_PQ,
+};
+
 /**
  * struct dpu_crtc_state - dpu container for atomic crtc state
  * @base: Base drm crtc state structure
@@ -203,6 +209,7 @@ struct dpu_crtc {
  * @num_ctls      : Number of ctl paths in use
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
+ * @panel_color_mode: fixed-panel BT.2020 input transfer function
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
  */
 struct dpu_crtc_state {
@@ -210,6 +217,7 @@ struct dpu_crtc_state {
 
 	bool bw_control;
 	bool bw_split_vote;
+	enum dpu_panel_color_mode panel_color_mode;
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
 	uint64_t input_fence_timeout_ns;

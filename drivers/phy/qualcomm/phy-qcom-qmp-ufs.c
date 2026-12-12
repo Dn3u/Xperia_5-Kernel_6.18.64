@@ -1113,6 +1113,9 @@ struct qmp_phy_cfg {
 	/* array of registers with different offsets */
 	const unsigned int *regs;
 
+	/* Minimum settling time after asserting or releasing the PHY reset. */
+	unsigned int reset_delay_us;
+
 	/* true, if PCS block has no separate SW_RESET register */
 	bool no_pcs_sw_reset;
 };
@@ -1498,6 +1501,62 @@ static const struct qmp_phy_cfg sm8150_ufsphy_cfg = {
 	.regs			= ufsphy_v4_regs_layout,
 };
 
+/* Sony Bahamut uses the QMP v4 HS-G3 Rate B calibration. */
+static const struct qmp_phy_init_tbl bahamut_ufsphy_g3_tx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_1, 0x35),
+};
+
+static const struct qmp_phy_init_tbl bahamut_ufsphy_g3_rx[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FO_GAIN, 0x0e),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x5a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_LOW, 0x6d),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH, 0x6d),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH2, 0xed),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH4, 0x3c),
+};
+
+static const struct qmp_phy_init_tbl bahamut_ufsphy_g3_pcs[] = {
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TIMER_20US_CORECLK_STEPS_MSB, 0x16),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TIMER_20US_CORECLK_STEPS_LSB, 0xd8),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_PLL_CNTL, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_HSGEAR_CAPABILITY, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_RX_HSGEAR_CAPABILITY, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_PWM_GEAR_BAND, 0xaa),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_UFS_TX_HS_GEAR_BAND, 0x06),
+};
+
+static const struct qmp_phy_cfg bahamut_ufsphy_cfg = {
+	.lanes			= 2,
+
+	.offsets		= &qmp_ufs_offsets,
+	.max_supported_gear	= UFS_HS_G3,
+
+	.tbls = {
+		.serdes		= sm8150_ufsphy_serdes,
+		.serdes_num	= ARRAY_SIZE(sm8150_ufsphy_serdes),
+		.tx		= sm8150_ufsphy_tx,
+		.tx_num		= ARRAY_SIZE(sm8150_ufsphy_tx),
+		.rx		= sm8150_ufsphy_rx,
+		.rx_num		= ARRAY_SIZE(sm8150_ufsphy_rx),
+		.pcs		= sm8150_ufsphy_pcs,
+		.pcs_num	= ARRAY_SIZE(sm8150_ufsphy_pcs),
+	},
+	.tbls_hs_b = {
+		.serdes		= sm8150_ufsphy_hs_b_serdes,
+		.serdes_num	= ARRAY_SIZE(sm8150_ufsphy_hs_b_serdes),
+		.tx		= bahamut_ufsphy_g3_tx,
+		.tx_num		= ARRAY_SIZE(bahamut_ufsphy_g3_tx),
+		.rx		= bahamut_ufsphy_g3_rx,
+		.rx_num		= ARRAY_SIZE(bahamut_ufsphy_g3_rx),
+		.pcs		= bahamut_ufsphy_g3_pcs,
+		.pcs_num	= ARRAY_SIZE(bahamut_ufsphy_g3_pcs),
+	},
+	.vreg_list		= sm8150_ufsphy_vreg_l,
+	.num_vregs		= ARRAY_SIZE(sm8150_ufsphy_vreg_l),
+	.regs			= ufsphy_v4_regs_layout,
+	.reset_delay_us		= 1000,
+};
+
 static const struct qmp_phy_cfg sm8250_ufsphy_cfg = {
 	.lanes			= 2,
 
@@ -1867,11 +1926,17 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 	if (ret)
 		return ret;
 
+	if (cfg->reset_delay_us)
+		usleep_range(cfg->reset_delay_us, cfg->reset_delay_us + 100);
+
 	qmp_ufs_init_registers(qmp, cfg);
 
 	ret = reset_control_deassert(qmp->ufs_reset);
 	if (ret)
 		return ret;
+
+	if (cfg->reset_delay_us)
+		usleep_range(cfg->reset_delay_us, cfg->reset_delay_us + 100);
 
 	/* Pull PHY out of reset state */
 	if (!cfg->no_pcs_sw_reset)
@@ -2204,6 +2269,9 @@ static const struct of_device_id qmp_ufs_of_match_table[] = {
 	}, {
 		.compatible = "qcom,sm8150-qmp-ufs-phy",
 		.data = &sm8150_ufsphy_cfg,
+	}, {
+		.compatible = "sony,bahamut-qmp-ufs-phy",
+		.data = &bahamut_ufsphy_cfg,
 	}, {
 		.compatible = "qcom,sm8250-qmp-ufs-phy",
 		.data = &sm8250_ufsphy_cfg,

@@ -6,10 +6,13 @@
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/phy/phy.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_print.h>
 
 #include "dp_reg.h"
 #include "dp_aux.h"
+
+#define DP_AUX_DDC_SEGMENT_ADDR 0x30
 
 enum msm_dp_aux_err {
 	DP_AUX_ERR_NONE,
@@ -40,6 +43,7 @@ struct msm_dp_aux_private {
 	bool initted;
 	bool is_edp;
 	bool enable_xfers;
+	bool edid_send_address;
 	u32 offset;
 	u32 segment;
 
@@ -243,19 +247,17 @@ static ssize_t msm_dp_aux_cmd_fifo_rx(struct msm_dp_aux_private *aux,
 static void msm_dp_aux_update_offset_and_segment(struct msm_dp_aux_private *aux,
 					     struct drm_dp_aux_msg *input_msg)
 {
-	u32 edid_address = 0x50;
-	u32 segment_address = 0x30;
 	bool i2c_read = input_msg->request &
 		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
 	u8 *data;
 
-	if (aux->native || i2c_read || ((input_msg->address != edid_address) &&
-		(input_msg->address != segment_address)))
+	if (aux->native || i2c_read || ((input_msg->address != DDC_ADDR) &&
+		(input_msg->address != DP_AUX_DDC_SEGMENT_ADDR)))
 		return;
 
 
 	data = input_msg->buffer;
-	if (input_msg->address == segment_address)
+	if (input_msg->address == DP_AUX_DDC_SEGMENT_ADDR)
 		aux->segment = *data;
 	else
 		aux->offset = *data;
@@ -266,7 +268,6 @@ static void msm_dp_aux_update_offset_and_segment(struct msm_dp_aux_private *aux,
  *
  * @aux: DP AUX private structure
  * @input_msg: input message from DRM upstream APIs
- * @send_seg: send the segment to sink
  *
  * return: void
  *
@@ -274,18 +275,14 @@ static void msm_dp_aux_update_offset_and_segment(struct msm_dp_aux_private *aux,
  * sinks that do not handle the i2c middle-of-transaction flag correctly.
  */
 static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
-				   struct drm_dp_aux_msg *input_msg,
-				   bool send_seg)
+				   struct drm_dp_aux_msg *input_msg)
 {
 	struct drm_dp_aux_msg helper_msg;
-	u32 message_size = 0x10;
-	u32 segment_address = 0x30;
-	u32 const edid_block_length = 0x80;
 	bool i2c_mot = input_msg->request & DP_AUX_I2C_MOT;
 	bool i2c_read = input_msg->request &
 		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
 
-	if (!i2c_mot || !i2c_read || (input_msg->size == 0))
+	if (aux->native || input_msg->address != DDC_ADDR || !i2c_mot || !i2c_read)
 		return;
 
 	/*
@@ -294,12 +291,12 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
 	 * duplicate AUX transactions related to this while reading the
 	 * first 16 bytes of each block.
 	 */
-	if (!(aux->offset % edid_block_length) || !send_seg)
-		goto end;
+	if (!(aux->offset % EDID_LENGTH))
+		return;
 
 	aux->read = false;
 	aux->cmd_busy = true;
-	aux->no_send_addr = true;
+	aux->no_send_addr = !aux->edid_send_address;
 	aux->no_send_stop = true;
 
 	/*
@@ -312,7 +309,7 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
 
 	if (aux->segment) {
 		memset(&helper_msg, 0, sizeof(helper_msg));
-		helper_msg.address = segment_address;
+		helper_msg.address = DP_AUX_DDC_SEGMENT_ADDR;
 		helper_msg.buffer = &aux->segment;
 		helper_msg.size = 1;
 		msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
@@ -330,11 +327,6 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
 	helper_msg.buffer = &aux->offset;
 	helper_msg.size = 1;
 	msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
-
-end:
-	aux->offset += message_size;
-	if (aux->offset == 0x80 || aux->offset == 0x100)
-		aux->segment = 0x0; /* reset segment at end of block */
 }
 
 /*
@@ -390,19 +382,14 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 		goto exit;
 	}
 
-	msm_dp_aux_update_offset_and_segment(aux, msg);
-	msm_dp_aux_transfer_helper(aux, msg, true);
+	msm_dp_aux_transfer_helper(aux, msg);
 
 	aux->read = msg->request & (DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
 	aux->cmd_busy = true;
 
-	if (aux->read) {
-		aux->no_send_addr = true;
-		aux->no_send_stop = false;
-	} else {
-		aux->no_send_addr = true;
-		aux->no_send_stop = true;
-	}
+	aux->no_send_addr = !aux->edid_send_address ||
+			    (msg->address != DDC_ADDR && msg->address != DP_AUX_DDC_SEGMENT_ADDR);
+	aux->no_send_stop = !aux->read;
 
 	ret = msm_dp_aux_cmd_fifo_tx(aux, msg);
 	if (ret < 0) {
@@ -418,8 +405,18 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 		aux->retry_cnt = 0;
 		switch (aux->aux_error_num) {
 		case DP_AUX_ERR_NONE:
-			if (aux->read)
+			if (aux->read) {
 				ret = msm_dp_aux_cmd_fifo_rx(aux, msg);
+				/* A DEFER or short read must not skip EDID bytes. */
+				if (ret > 0 && !aux->native && msg->address == DDC_ADDR &&
+				    (msg->request & DP_AUX_I2C_MOT)) {
+					aux->offset += ret;
+					if (aux->offset % EDID_LENGTH == 0)
+						aux->segment = 0;
+				}
+			} else if (ret > 0) {
+				msm_dp_aux_update_offset_and_segment(aux, msg);
+			}
 			msg->reply = aux->native ? DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
 			break;
 		case DP_AUX_ERR_DEFER:
@@ -444,6 +441,34 @@ exit:
 	pm_runtime_put_sync(msm_dp_aux->dev);
 
 	return ret;
+}
+
+const struct drm_edid *msm_dp_aux_read_edid(struct drm_dp_aux *msm_dp_aux,
+					  struct drm_connector *connector)
+{
+	struct msm_dp_aux_private *aux =
+		container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+	const struct drm_edid *edid;
+
+	edid = drm_edid_read_ddc(connector, &msm_dp_aux->ddc);
+	if (edid || aux->is_edp)
+		return edid;
+
+	/*
+	 * Some DP-to-HDMI converters return data from the previous EDID
+	 * offset when address transmission is suppressed. Retry using an
+	 * address phase for EDID writes and reads, including the offset
+	 * writes injected between I2C-over-AUX reads.
+	 */
+	mutex_lock(&aux->mutex);
+	aux->edid_send_address = true;
+	mutex_unlock(&aux->mutex);
+	edid = drm_edid_read_ddc(connector, &msm_dp_aux->ddc);
+	mutex_lock(&aux->mutex);
+	aux->edid_send_address = false;
+	mutex_unlock(&aux->mutex);
+
+	return edid;
 }
 
 irqreturn_t msm_dp_aux_isr(struct drm_dp_aux *msm_dp_aux, u32 isr)

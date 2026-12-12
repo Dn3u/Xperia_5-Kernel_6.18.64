@@ -34,6 +34,16 @@ properties:
   reg:
     maxItems: 1
 
+  qcom,hw-strobe-option:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2]
+    description: |
+      Selects hardware strobe input routing on PM8150-series three-channel
+      hardware. Value 0 uses the dedicated strobe for all channels. Value 1
+      uses the dedicated strobe for channels 1 and 2 and GPIO10 for channel 3.
+      Value 2 uses the dedicated strobe for channel 1, GPIO9 for channel 2
+      and GPIO10 for channel 3.
+
 patternProperties:
   "^led-[0-3]$":
     type: object
@@ -71,6 +81,10 @@ patternProperties:
           - minimum: 25000
             maximum: 2000000
             multipleOf: 25000
+
+      qcom,hw-strobe-edge-trigger:
+        type: boolean
+        description: Trigger external hardware strobe on the rising edge.
 
       flash-max-timeout-us:
         minimum: 10000

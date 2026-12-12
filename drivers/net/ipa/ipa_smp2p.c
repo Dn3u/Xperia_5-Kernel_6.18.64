@@ -67,6 +67,7 @@ struct ipa_smp2p {
 	u32 setup_ready_irq;
 	bool power_on;
 	bool notified;
+	bool x5_clock_advertised;
 	bool setup_disabled;
 	struct mutex mutex;
 	struct notifier_block panic_notifier;
@@ -103,6 +104,25 @@ static void ipa_smp2p_notify(struct ipa_smp2p *smp2p)
 	qcom_smem_state_update_bits(smp2p->valid_state, mask, value);
 
 	smp2p->notified = true;
+}
+
+/* The diagnostic publishes the state read by the normal clock-query path. */
+void ipa_smp2p_advertise_clock(struct ipa *ipa)
+{
+	struct ipa_smp2p *smp2p = ipa->smp2p;
+
+	ipa_smp2p_notify(smp2p);
+	smp2p->x5_clock_advertised = true;
+	dev_info(ipa->dev, "x5-ipa-clock: published actual power=%u\n", smp2p->power_on);
+}
+
+void ipa_smp2p_clear_advertised_clock(struct ipa *ipa)
+{
+	if (ipa->smp2p->x5_clock_advertised) {
+		ipa_smp2p_notify_reset(ipa);
+		ipa->smp2p->x5_clock_advertised = false;
+		dev_info(ipa->dev, "x5-ipa-clock: cleared diagnostic state\n");
+	}
 }
 
 /* Threaded IRQ handler for modem "ipa-clock-query" SMP2P interrupt */

@@ -266,6 +266,13 @@ config VIDEO_IMX412
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx412.
 
+config VIDEO_IMX563
+	tristate "Sony IMX563 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  V4L2 support for the Sony IMX563 C-PHY raw camera sensor
+	  found in Xperia 5. The module will be called imx563.
+
 config VIDEO_IMX415
 	tristate "Sony IMX415 sensor support"
 	depends on OF_GPIO
@@ -733,11 +740,28 @@ config VIDEO_S5C73M3
 	  This is a V4L2 sensor driver for Samsung S5C73M3
 	  8 Mpixel camera.
 
+config VIDEO_S5K3M3
+	tristate "Samsung S5K3M3 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5K3M3 13MP raw
+	  camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k3m3.
+
 config VIDEO_S5K5BAF
 	tristate "Samsung S5K5BAF sensor support"
 	help
 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
 	  camera sensor with an embedded SoC image signal processor.
+
+config VIDEO_S5K4H7
+	tristate "Samsung S5K4H7 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  V4L2 support for the Samsung S5K4H7 raw camera sensor.
+	  The module will be called s5k4h7.
 
 config VIDEO_S5K6A3
 	tristate "Samsung S5K6A3 sensor support"
@@ -822,6 +846,14 @@ config VIDEO_AK7375
 	  AK7375 is a 12 bit DAC with 120mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_SONY_VULTURE_VCM
+	tristate "Sony Xperia 5 Vulture lens controller"
+	depends on NVMEM
+	select V4L2_CCI_I2C
+	help
+	  Enable the lens controller and read-only factory calibration for
+	  the main and telephoto camera modules of the Sony Xperia 5.
 
 config VIDEO_DW9714
 	tristate "DW9714 lens voice coil support"

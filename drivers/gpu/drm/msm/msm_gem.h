@@ -106,6 +106,8 @@ struct msm_gem_vm {
 	 * Protected by vm lock.  See msm_gem_lock_vm_and_obj(), for ex.
 	 */
 	struct drm_mm mm;
+	/** @boot_scanout: VA reservation for the firmware display buffer. */
+	struct drm_mm_node boot_scanout;
 
 	/** @mmu: The mmu object which manages the pgtables */
 	struct msm_mmu *mmu;

@@ -2,6 +2,9 @@
 /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/mutex.h>
+
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_managed.h>
 
 #include "dpu_hwio.h"
@@ -23,6 +26,74 @@
 #define PCC_BLUE_R_OFF 0x18
 #define PCC_BLUE_G_OFF 0x24
 #define PCC_BLUE_B_OFF 0x30
+
+/* DSPP IGC v3 */
+#define IGC_EN BIT(0)
+#define IGC_INDEX_UPDATE BIT(25)
+#define IGC_DSPP_DISABLE_MASK GENMASK(31, 28)
+
+static DEFINE_MUTEX(dpu_igc_lock);
+
+static u32 dpu_igc_lut_sample(u16 previous, u16 sample, unsigned int i)
+{
+	u32 value = sample;
+
+	/*
+	 * DRM samples both endpoints, while the IGC addresses its RAM on a
+	 * 1/256 grid. Resample the interior and retain both endpoints.
+	 */
+	if (i && i != DPU_DEGAMMA_LUT_SIZE - 1)
+		value = DIV_ROUND_CLOSEST(previous * i +
+					  sample * (DPU_DEGAMMA_LUT_SIZE - i),
+					  DPU_DEGAMMA_LUT_SIZE);
+
+	return drm_color_lut_extract(value, 12);
+}
+
+static void dpu_setup_dspp_igc(struct dpu_hw_dspp *ctx,
+			       const struct drm_color_lut *lut)
+{
+	u32 opmode = ctx->cap->sblk->igc.base;
+	u32 select = IGC_DSPP_DISABLE_MASK & ~BIT(28 + ctx->idx - DSPP_0);
+	unsigned int i;
+
+	if (!lut) {
+		DPU_REG_WRITE(&ctx->hw, opmode, 0);
+		return;
+	}
+
+	/* All DSPPs share the LUT write ports. Each channel has its own index. */
+	mutex_lock(&dpu_igc_lock);
+	for (i = 0; i < DPU_DEGAMMA_LUT_SIZE; i++) {
+		u32 flags = select | (i ? 0 : IGC_INDEX_UPDATE);
+		unsigned int previous = i ? i - 1 : 0;
+
+		DPU_REG_WRITE(&ctx->hw_top, DSPP_IGC_COLOR0_RAM_LUTN,
+			      flags | dpu_igc_lut_sample(lut[previous].green,
+							 lut[i].green, i));
+		DPU_REG_WRITE(&ctx->hw_top, DSPP_IGC_COLOR1_RAM_LUTN,
+			      flags | dpu_igc_lut_sample(lut[previous].blue,
+							 lut[i].blue, i));
+		DPU_REG_WRITE(&ctx->hw_top, DSPP_IGC_COLOR2_RAM_LUTN,
+			      flags | dpu_igc_lut_sample(lut[previous].red,
+							 lut[i].red, i));
+	}
+	mutex_unlock(&dpu_igc_lock);
+
+	DPU_REG_WRITE(&ctx->hw, opmode, IGC_EN);
+}
+
+/* DSPP_GC */
+#define GC_EN BIT(0)
+#define GC_DIS 0
+#define GC_8B_ROUND_EN BIT(1)
+#define GC_LUT_SWAP_OFF 0x1c
+#define GC_C0_OFF 0x4
+#define GC_C1_OFF 0xc
+#define GC_C2_OFF 0x14
+#define GC_C0_INDEX_OFF 0x8
+#define GC_C1_INDEX_OFF 0x10
+#define GC_C2_INDEX_OFF 0x18
 
 static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
 		struct dpu_hw_pcc_cfg *cfg)
@@ -63,6 +134,46 @@ static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
 	DPU_REG_WRITE(&ctx->hw, base, PCC_EN);
 }
 
+static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
+		const struct dpu_hw_gc_lut *gc_lut)
+{
+	int i = 0;
+	u32 base, reg;
+
+	if (!ctx) {
+		DRM_ERROR("invalid ctx\n");
+		return;
+	}
+
+	base = ctx->cap->sblk->gc.base;
+
+	if (!base) {
+		DRM_ERROR("invalid ctx %pK gc base\n", ctx);
+		return;
+	}
+
+	if (!gc_lut) {
+		DRM_DEBUG_DRIVER("disable gc feature\n");
+		DPU_REG_WRITE(&ctx->hw, base, GC_DIS);
+		return;
+	}
+
+	DPU_REG_WRITE(&ctx->hw, base + GC_C0_INDEX_OFF, 0);
+	DPU_REG_WRITE(&ctx->hw, base + GC_C1_INDEX_OFF, 0);
+	DPU_REG_WRITE(&ctx->hw, base + GC_C2_INDEX_OFF, 0);
+
+	for (i = 0; i < PGC_TBL_LEN; i++) {
+		DPU_REG_WRITE(&ctx->hw, base + GC_C0_OFF, gc_lut->c0[i]);
+		DPU_REG_WRITE(&ctx->hw, base + GC_C1_OFF, gc_lut->c1[i]);
+		DPU_REG_WRITE(&ctx->hw, base + GC_C2_OFF, gc_lut->c2[i]);
+	}
+
+	DPU_REG_WRITE(&ctx->hw, base + GC_LUT_SWAP_OFF, BIT(0));
+
+	reg = GC_EN | ((gc_lut->flags & PGC_8B_ROUND) ? GC_8B_ROUND_EN : 0);
+	DPU_REG_WRITE(&ctx->hw, base, reg);
+}
+
 /**
  * dpu_hw_dspp_init() - Initializes the DSPP hw driver object.
  * should be called once before accessing every DSPP.
@@ -92,6 +203,13 @@ struct dpu_hw_dspp *dpu_hw_dspp_init(struct drm_device *dev,
 	c->cap = cfg;
 	if (c->cap->sblk->pcc.base)
 		c->ops.setup_pcc = dpu_setup_dspp_pcc;
+	if (c->cap->sblk->gc.base)
+		c->ops.setup_gc = dpu_setup_dspp_gc;
+	if (c->cap->sblk->igc.version == 0x30001) {
+		c->hw_top.blk_addr = addr;
+		c->hw_top.log_mask = DPU_DBG_MASK_DSPP;
+		c->ops.setup_igc = dpu_setup_dspp_igc;
+	}
 
 	return c;
 }

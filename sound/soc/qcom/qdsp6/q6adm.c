@@ -25,6 +25,10 @@
 #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
 #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
+#define ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5	0x00010344
+#define ADM_MATRIX_CHANNEL_MIXER_MODULE		0x00010341
+#define ADM_MATRIX_MIXER_COEFFICIENTS		0x00010342
+#define ADM_MATRIX_GAIN_UNITY_Q14		0x4000
 
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
@@ -219,6 +223,7 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		switch (result->opcode) {
 		case ADM_CMD_DEVICE_OPEN_V5:
 		case ADM_CMD_DEVICE_CLOSE_V5:
+		case ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5:
 			list_for_each_entry(copp, &adm->copps_list, node) {
 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
 					copp->result = *result;
@@ -561,6 +566,67 @@ fail_cmd:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6adm_matrix_map);
+
+/*
+ * Route a mono PCM session to the left output of its stereo COPP.
+ * The matrix rule applies to this session, even when the COPP is shared.
+ */
+int q6adm_mono_to_left(struct q6copp *copp, u16 session_id)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 payload_addr_lsw;
+		u32 payload_addr_msw;
+		u32 mem_map_handle;
+		u32 payload_size;
+		u16 matrix_id;
+		u16 session_id;
+		u16 device_id;
+		u16 reserved;
+		u32 module_id;
+		u32 param_id;
+		u16 param_size;
+		u16 reserved_param;
+		u32 rule;
+		u16 output_channels;
+		u16 input_channels;
+		u16 output_map[2];
+		u16 input_map;
+		u16 gain[2];
+		u16 padding;
+	} __packed __aligned(4) cmd = {};
+	int ret;
+
+	if (copp->channels == 1)
+		return 0;
+	if (copp->channels != 2)
+		return -EINVAL;
+
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.src_port = q6afe_get_port_id(copp->afe_port);
+	cmd.hdr.dest_port = copp->id;
+	cmd.hdr.token = copp->afe_port << 16 | copp->copp_idx;
+	cmd.hdr.opcode = ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5;
+	cmd.payload_size = sizeof(cmd) - offsetof(typeof(cmd), module_id);
+	cmd.matrix_id = ADM_MATRIX_ID_AUDIO_RX;
+	cmd.session_id = session_id;
+	cmd.device_id = copp->id;
+	cmd.module_id = ADM_MATRIX_CHANNEL_MIXER_MODULE;
+	cmd.param_id = ADM_MATRIX_MIXER_COEFFICIENTS;
+	cmd.param_size = sizeof(cmd) - offsetof(typeof(cmd), rule);
+	cmd.output_channels = 2;
+	cmd.input_channels = 1;
+	cmd.output_map[0] = PCM_CHANNEL_FL;
+	cmd.output_map[1] = PCM_CHANNEL_FR;
+	cmd.input_map = PCM_CHANNEL_FC;
+	cmd.gain[0] = ADM_MATRIX_GAIN_UNITY_Q14;
+
+	ret = q6adm_apr_send_copp_pkt(copp->adm, copp, (struct apr_pkt *)&cmd, 0);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(q6adm_mono_to_left);
 
 /**
  * q6adm_close() - Close adm copp

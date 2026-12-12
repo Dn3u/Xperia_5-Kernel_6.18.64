@@ -4,11 +4,13 @@
  */
 
 #include <linux/delay.h>
+#include <linux/device/devres.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -179,6 +181,7 @@ struct pmic_typec_port {
 	int				cc;
 	bool				debouncing_cc;
 	struct delayed_work		cc_debounce_dwork;
+	unsigned int			boot_typec_mode;
 
 	spinlock_t			lock;	/* Register atomicity */
 };
@@ -635,6 +638,18 @@ done:
 	(TYPEC_STATE_MACHINE_CHANGE_INT_EN | TYPEC_VBUS_ERROR_INT_EN | \
 	 TYPEC_DEBOUNCE_DONE_INT_EN)
 
+static void qcom_pmic_typec_restore_boot_mode(void *data)
+{
+	struct pmic_typec_port *port = data;
+	int ret;
+
+	ret = regmap_update_bits(port->regmap, port->base + TYPEC_MODE_CFG_REG,
+				 TYPEC_TRY_MODE_MASK | TYPEC_POWER_ROLE_CMD_MASK,
+				 port->boot_typec_mode);
+	if (ret)
+		dev_warn(port->dev, "could not restore boot Type-C mode: %d\n", ret);
+}
+
 static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 				      struct tcpm_port *tcpm_port)
 {
@@ -661,6 +676,8 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, EN_TRY_SNK);
 	if (ret)
 		goto done;
+	devm_remove_action_nowarn(pmic_typec_port->dev,
+				  qcom_pmic_typec_restore_boot_mode, pmic_typec_port);
 
 	/* Configure VCONN for software control */
 	ret = regmap_update_bits(pmic_typec_port->regmap,
@@ -698,6 +715,51 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 		disable_irq(pmic_typec_port->irq_data[i].irq);
 
 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+}
+
+static void qcom_pmic_typec_bahamut_reconnect(struct pmic_typec_port *port)
+{
+	unsigned int misc, sink;
+	int ret;
+
+	if (!of_machine_is_compatible("sony,bahamut-generic"))
+		return;
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc);
+	if (ret || (misc & SNK_SRC_MODE) ||
+	    (misc & (CC_ATTACHED | TYPEC_VBUS_DETECT)) !=
+		    (CC_ATTACHED | TYPEC_VBUS_DETECT))
+		return;
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_SNK_STATUS_REG, &sink);
+	if (ret)
+		return;
+	sink &= DETECTED_SNK_TYPE_MASK;
+	if (sink != SNK_RP_1P5 && sink != SNK_RP_3P0)
+		return;
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_MODE_CFG_REG,
+			  &port->boot_typec_mode);
+	if (ret)
+		return;
+	ret = devm_add_action(port->dev, qcom_pmic_typec_restore_boot_mode, port);
+	if (ret)
+		return;
+
+	/*
+	 * A source attached by the boot firmware may have exhausted its
+	 * Source_Capabilities retries. Remove Rd long enough for the source
+	 * to see the detach. Port startup will restore the normal DRP policy.
+	 */
+	ret = regmap_update_bits(port->regmap, port->base + TYPEC_MODE_CFG_REG,
+				 TYPEC_TRY_MODE_MASK | TYPEC_POWER_ROLE_CMD_MASK,
+				 TYPEC_DISABLE_CMD);
+	if (ret) {
+		devm_release_action(port->dev, qcom_pmic_typec_restore_boot_mode, port);
+		dev_warn(port->dev, "failed to reattach boot-time Type-C source: %d\n", ret);
+		return;
+	}
+	msleep(350);
 }
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
@@ -771,6 +833,8 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 
 	tcpm->port_start = qcom_pmic_typec_port_start;
 	tcpm->port_stop = qcom_pmic_typec_port_stop;
+
+	qcom_pmic_typec_bahamut_reconnect(pmic_typec_port);
 
 	return 0;
 }

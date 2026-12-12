@@ -6,6 +6,8 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/iommu.h>
+#include <linux/of.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
 #include <uapi/linux/sched/types.h>
@@ -177,6 +179,32 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 	return -ENOSYS;
 }
 
+static int msm_kms_reserve_boot_scanout(struct drm_gpuvm *vm, struct device *dev)
+{
+	struct iommu_resv_region *region;
+	struct msm_gem_vm *msm_vm = to_msm_vm(vm);
+	LIST_HEAD(regions);
+	int ret = -ENOENT;
+
+	if (!of_machine_is_compatible("sony,bahamut-generic") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm8150-mdss") ||
+	    !of_property_present(dev->of_node, "memory-region"))
+		return 0;
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		if (region->type != IOMMU_RESV_DIRECT)
+			continue;
+
+		msm_vm->boot_scanout.start = region->start;
+		msm_vm->boot_scanout.size = region->length;
+		ret = drm_mm_reserve_node(&msm_vm->mm, &msm_vm->boot_scanout);
+		break;
+	}
+	iommu_put_resv_regions(dev, &regions);
+	return ret;
+}
+
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
 	struct drm_gpuvm *vm;
@@ -185,6 +213,7 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct device *iommu_dev;
+	int ret;
 
 	/*
 	 * IOMMUs can be a part of MDSS device tree binding, or the
@@ -209,6 +238,13 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		dev_err(mdp_dev, "vm create, error %pe\n", vm);
 		mmu->funcs->destroy(mmu);
 		return vm;
+	}
+
+	ret = msm_kms_reserve_boot_scanout(vm, iommu_dev);
+	if (ret) {
+		mmu->funcs->detach(mmu);
+		drm_gpuvm_put(vm);
+		return ERR_PTR(ret);
 	}
 
 	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);

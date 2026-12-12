@@ -73,6 +73,11 @@ enum tcpm_transmit_type {
  *		Called to set polarity
  * @set_vconn:	Called to enable or disable VCONN
  * @set_vbus:	Called to enable or disable VBUS
+ * @prepare_sink_voltage:
+ *		Optional; prepare a fixed-PDO voltage transition before Request.
+ *		The driver must enforce standby until set_current_limit() is called.
+ * @set_sink_pd_contract:
+ *		Notify the controller when an explicit sink contract starts or ends.
  * @set_current_limit:
  *		Optional; called to set current limit as negotiated
  *		with partner.
@@ -148,7 +153,9 @@ struct tcpc_dev {
 			       enum typec_orientation orientation);
 	int (*set_vconn)(struct tcpc_dev *dev, bool on);
 	int (*set_vbus)(struct tcpc_dev *dev, bool on, bool charge);
+	int (*prepare_sink_voltage)(struct tcpc_dev *dev, u32 mv);
 	int (*set_current_limit)(struct tcpc_dev *dev, u32 max_ma, u32 mv);
+	void (*set_sink_pd_contract)(struct tcpc_dev *dev, bool active);
 	int (*set_pd_rx)(struct tcpc_dev *dev, bool on);
 	int (*set_roles)(struct tcpc_dev *dev, bool attached,
 			 enum typec_role role, enum typec_data_role data);

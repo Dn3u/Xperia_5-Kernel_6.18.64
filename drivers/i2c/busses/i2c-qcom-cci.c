@@ -75,9 +75,12 @@
 #define CCI_RES_MAX	6
 
 #define CCI_I2C_SET_PARAM	1
+#define CCI_I2C_LOCK		6
+#define CCI_I2C_UNLOCK		7
 #define CCI_I2C_REPORT		8
 #define CCI_I2C_WRITE		9
 #define CCI_I2C_READ		10
+#define CCI_I2C_WRITE_NO_STOP	11
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
 
@@ -246,6 +249,20 @@ static int cci_reset(struct cci *cci)
 	return 0;
 }
 
+/* SM8150 Fast-mode Plus timing with a 37.5 MHz CCI source. */
+static const struct hw_params sm8150_fast_plus = {
+	.thigh = 16,
+	.tlow = 22,
+	.tsu_sto = 17,
+	.tsu_sta = 18,
+	.thd_dat = 16,
+	.thd_sta = 15,
+	.tbuf = 19,
+	.scl_stretch_en = 1,
+	.trdhld = 3,
+	.tsp = 3,
+};
+
 static void cci_init(struct cci *cci)
 {
 	u32 val = CCI_IRQ_MASK_0_I2C_M0_RD_DONE |
@@ -271,6 +288,9 @@ static void cci_init(struct cci *cci)
 			continue;
 
 		hw = &cci->data->params[mode];
+		if (mode == I2C_MODE_FAST_PLUS &&
+		    of_device_is_compatible(cci->dev->of_node, "qcom,sm8150-cci"))
+			hw = &sm8150_fast_plus;
 
 		val = hw->thigh << 16 | hw->tlow;
 		writel(val, cci->base + CCI_I2C_Mm_SCL_CTL(i));
@@ -330,7 +350,8 @@ static int cci_validate_queue(struct cci *cci, u8 master, u8 queue)
 }
 
 static int cci_i2c_read(struct cci *cci, u16 master,
-			u16 addr, u8 *buf, u16 len)
+			u16 addr, u8 *buf, u16 len,
+			const struct i2c_msg *reg)
 {
 	u32 val, words_read, words_exp;
 	u8 queue = QUEUE_1;
@@ -348,8 +369,20 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
+	if (reg) {
+		writel(CCI_I2C_LOCK,
+		       cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+		val = CCI_I2C_WRITE_NO_STOP | reg->len << 4;
+		for (i = 0; i < reg->len; i++)
+			val |= (u32)reg->buf[i] << (8 * (i + 1));
+		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	}
+
 	val = CCI_I2C_READ | len << 4;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	if (reg)
+		writel(CCI_I2C_UNLOCK,
+		       cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
 	ret = cci_run_queue(cci, master, queue);
 	if (ret < 0)
@@ -430,11 +463,25 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 	if (ret < 0)
 		goto err;
 
+	/*
+	 * The SM8150 CCI can issue a repeated START after a register
+	 * address that fits in a single WRITE_NO_STOP queue word.
+	 */
+	if (num == 2 && msgs[0].len && msgs[0].len <= 3 &&
+	    msgs[0].addr == msgs[1].addr &&
+	    !(msgs[0].flags & ~I2C_M_DMA_SAFE) &&
+	    (msgs[1].flags & ~I2C_M_DMA_SAFE) == I2C_M_RD &&
+	    of_device_is_compatible(cci->dev->of_node, "qcom,sm8150-cci")) {
+		ret = cci_i2c_read(cci, cci_master->master, msgs[1].addr,
+				   msgs[1].buf, msgs[1].len, &msgs[0]);
+		goto done;
+	}
+
 	for (i = 0; i < num; i++) {
 		if (msgs[i].flags & I2C_M_RD)
 			ret = cci_i2c_read(cci, cci_master->master,
 					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len);
+					   msgs[i].len, NULL);
 		else
 			ret = cci_i2c_write(cci, cci_master->master,
 					    msgs[i].addr, msgs[i].buf,
@@ -444,6 +491,7 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 			break;
 	}
 
+done:
 	if (!ret)
 		ret = num;
 
@@ -522,6 +570,10 @@ static int cci_probe(struct platform_device *pdev)
 	if (!cci->data)
 		return -ENOENT;
 
+	/* The controller reset completion uses master 0 even without its bus. */
+	for (i = 0; i < ARRAY_SIZE(cci->master); i++)
+		init_completion(&cci->master[i].irq_complete);
+
 	for_each_available_child_of_node_scoped(dev->of_node, child) {
 		struct cci_master *master;
 		u32 idx;
@@ -560,8 +612,6 @@ static int cci_probe(struct platform_device *pdev)
 			else if (val == I2C_MAX_FAST_MODE_PLUS_FREQ)
 				master->mode = I2C_MODE_FAST_PLUS;
 		}
-
-		init_completion(&master->irq_complete);
 	}
 
 	/* Memory */

@@ -583,6 +583,19 @@ config ST_UVIS25_SPI
 	depends on ST_UVIS25
 	select REGMAP_SPI
 
+config TCS3400
+	tristate "AMS TCS3400 RGBC and infrared light sensor"
+	depends on I2C
+	select IIO_BUFFER
+	select IIO_TRIGGERED_BUFFER
+	help
+	  Enable support for the AMS TCS3400 color and infrared light sensor.
+	  Use direct reads for individual channels or a trigger to collect
+	  red, green, blue, clear and infrared values through an IIO buffer.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called tcs3400.
+
 config TCS3414
 	tristate "TAOS TCS3414 digital color sensor"
 	depends on I2C

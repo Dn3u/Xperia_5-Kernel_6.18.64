@@ -44,6 +44,7 @@
 
 struct camss_subdev_resources {
 	char *regulators[CAMSS_RES_MAX];
+	int regulator_loads[CAMSS_RES_MAX];
 	char *clock[CAMSS_RES_MAX];
 	char *clock_for_reset[CAMSS_RES_MAX];
 	u32 clock_rate[CAMSS_RES_MAX][CAMSS_RES_MAX];
@@ -83,6 +84,7 @@ enum camss_version {
 	CAMSS_8x16,
 	CAMSS_8x53,
 	CAMSS_8x96,
+	CAMSS_8150,
 	CAMSS_8250,
 	CAMSS_8280XP,
 	CAMSS_8300,
@@ -113,6 +115,8 @@ struct camss_resources {
 };
 
 struct camss {
+	struct mutex stream_lock;
+	struct list_head stream_refs;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct media_device media_dev;

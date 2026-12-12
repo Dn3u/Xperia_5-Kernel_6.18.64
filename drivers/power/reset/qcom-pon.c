@@ -12,6 +12,15 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_SUBTYPE			0x05
+#define PON_SUBTYPE_GEN2_PRIMARY	0x04
+#define PON_GEN2_PON_REASON		0xc0
+#define PON_GEN2_WARM_REASON		0xc2
+#define PON_REASON_DC_CHG		BIT(3)
+#define PON_REASON_USB_CHG		BIT(4)
+#define PON_REASON_CBLPWR		BIT(6)
+#define PON_REASON_KPDPWR		BIT(7)
+
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
@@ -24,6 +33,7 @@ struct qcom_pon {
 	struct regmap *regmap;
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
+	struct notifier_block xperia_poweroff_notifier;
 	long reason_shift;
 };
 
@@ -44,10 +54,52 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 	return ret;
 }
 
+/*
+ * Bahamut's firmware expects the restart-reason field to be clear after a
+ * normal power-off. Reset it only on power-off, preserving reboot requests.
+ */
+static int xperia_pon_poweroff(struct notifier_block *notifier,
+			      unsigned long event, void *command)
+{
+	struct qcom_pon *pon = container_of(notifier, struct qcom_pon,
+					   xperia_poweroff_notifier);
+
+	if (event == SYS_POWER_OFF)
+		qcom_pon_reboot_mode_write(&pon->reboot_mode, 0);
+
+	return NOTIFY_DONE;
+}
+
+static ssize_t power_on_source_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct qcom_pon *pon = dev_get_drvdata(dev);
+	unsigned int reason, warm;
+	int ret;
+
+	ret = regmap_read(pon->regmap, pon->baseaddr + PON_GEN2_WARM_REASON, &warm);
+	if (ret)
+		return ret;
+	ret = regmap_read(pon->regmap, pon->baseaddr + PON_GEN2_PON_REASON, &reason);
+	if (ret)
+		return ret;
+
+	if (warm)
+		return sysfs_emit(buf, "restart\n");
+	if (reason & PON_REASON_KPDPWR)
+		return sysfs_emit(buf, "power-key\n");
+	if (reason & (PON_REASON_DC_CHG | PON_REASON_USB_CHG | PON_REASON_CBLPWR))
+		return sysfs_emit(buf, "charger\n");
+
+	return sysfs_emit(buf, "other\n");
+}
+static DEVICE_ATTR_RO(power_on_source);
+
 static int qcom_pon_probe(struct platform_device *pdev)
 {
 	struct qcom_pon *pon;
 	long reason_shift;
+	unsigned int subtype;
 	int error;
 
 	pon = devm_kzalloc(&pdev->dev, sizeof(*pon), GFP_KERNEL);
@@ -82,7 +134,27 @@ static int qcom_pon_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pon);
 
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pm8998-pon") &&
+	    !regmap_read(pon->regmap, pon->baseaddr + PON_SUBTYPE, &subtype) &&
+	    subtype == PON_SUBTYPE_GEN2_PRIMARY) {
+		if (of_machine_is_compatible("sony,bahamut-generic")) {
+			pon->xperia_poweroff_notifier.notifier_call = xperia_pon_poweroff;
+			error = devm_register_reboot_notifier(&pdev->dev,
+						     &pon->xperia_poweroff_notifier);
+			if (error)
+				return error;
+		}
+		error = device_create_file(&pdev->dev, &dev_attr_power_on_source);
+		if (error)
+			dev_warn(&pdev->dev, "could not expose power-on source: %d\n", error);
+	}
+
 	return devm_of_platform_populate(&pdev->dev);
+}
+
+static void qcom_pon_remove(struct platform_device *pdev)
+{
+	device_remove_file(&pdev->dev, &dev_attr_power_on_source);
 }
 
 static const struct of_device_id qcom_pon_id_table[] = {
@@ -97,6 +169,7 @@ MODULE_DEVICE_TABLE(of, qcom_pon_id_table);
 
 static struct platform_driver qcom_pon_driver = {
 	.probe = qcom_pon_probe,
+	.remove = qcom_pon_remove,
 	.driver = {
 		.name = "qcom-pon",
 		.of_match_table = qcom_pon_id_table,

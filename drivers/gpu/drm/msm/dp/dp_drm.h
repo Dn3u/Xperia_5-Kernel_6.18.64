@@ -12,12 +12,25 @@
 #include "msm_drv.h"
 #include "dp_display.h"
 
+struct msm_dp_bridge_state {
+	struct drm_bridge_state base;
+	struct msm_dp_color_state color;
+};
+
+#define to_msm_dp_bridge_state(x) container_of((x), struct msm_dp_bridge_state, base)
+
 struct msm_dp_bridge {
 	struct drm_bridge bridge;
 	struct msm_dp *msm_dp_display;
 };
 
 #define to_dp_bridge(x)     container_of((x), struct msm_dp_bridge, bridge)
+
+bool msm_dp_has_static_hdr(const struct msm_dp *dp);
+void msm_dp_set_color_flush(struct msm_dp *dp, bool needs_flush);
+int msm_dp_check_color(struct msm_dp *dp, const struct drm_crtc_state *crtc,
+		       const struct drm_connector_state *conn,
+		       struct msm_dp_color_state *color);
 
 struct drm_connector *msm_dp_drm_connector_init(struct msm_dp *msm_dp_display,
 					    struct drm_encoder *encoder);

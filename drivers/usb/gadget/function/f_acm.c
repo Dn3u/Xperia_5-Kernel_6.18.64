@@ -247,6 +247,12 @@ static struct usb_ss_ep_comp_descriptor acm_ss_bulk_comp_desc = {
 	.bDescriptorType =      USB_DT_SS_ENDPOINT_COMP,
 };
 
+static struct usb_ss_ep_comp_descriptor acm_ss_notify_comp_desc = {
+	.bLength =		sizeof acm_ss_notify_comp_desc,
+	.bDescriptorType =	USB_DT_SS_ENDPOINT_COMP,
+	.wBytesPerInterval =	cpu_to_le16(GS_NOTIFY_MAXPACKET),
+};
+
 static struct usb_descriptor_header *acm_ss_function[] = {
 	(struct usb_descriptor_header *) &acm_iad_descriptor,
 	(struct usb_descriptor_header *) &acm_control_interface_desc,
@@ -255,7 +261,7 @@ static struct usb_descriptor_header *acm_ss_function[] = {
 	(struct usb_descriptor_header *) &acm_descriptor,
 	(struct usb_descriptor_header *) &acm_union_desc,
 	(struct usb_descriptor_header *) &acm_hs_notify_desc,
-	(struct usb_descriptor_header *) &acm_ss_bulk_comp_desc,
+	(struct usb_descriptor_header *) &acm_ss_notify_comp_desc,
 	(struct usb_descriptor_header *) &acm_data_interface_desc,
 	(struct usb_descriptor_header *) &acm_ss_in_desc,
 	(struct usb_descriptor_header *) &acm_ss_bulk_comp_desc,

@@ -95,6 +95,7 @@
 #define VFE_REG_UPDATE_CMD			(0x4ac)
 #define		REG_UPDATE_RDI(n)		BIT(1 + (n))
 
+#define VFE_BUS_IRQ_BANKS			(3)
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
 #define VFE_BUS_IRQ_CLEAR(n)		(0x2050 + (n) * 4)
 #define VFE_BUS_IRQ_STATUS(n)		(0x205c + (n) * 4)
@@ -196,7 +197,33 @@ static void vfe_global_reset(struct vfe_device *vfe)
 			 GLOBAL_RESET_CMD_RDI2		|
 			 GLOBAL_RESET_CMD_RDI3;
 
-	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
+	unsigned int i;
+
+	/*
+	 * Retire pending stream interrupts before requesting reset. The
+	 * parent IRQ is edge-triggered, so a pending bus interrupt must
+	 * not keep the line asserted while the reset acknowledgement arrives.
+	 */
+	writel_relaxed(0, vfe->base + VFE_IRQ_MASK_0);
+	writel_relaxed(0, vfe->base + VFE_IRQ_MASK_1);
+	for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
+		writel_relaxed(0, vfe->base + VFE_BUS_IRQ_MASK(i));
+	readl(vfe->base + VFE_BUS_IRQ_MASK(VFE_BUS_IRQ_BANKS - 1));
+	synchronize_irq(vfe->irq);
+
+	for (i = 0; i < VFE_BUS_IRQ_BANKS; i++)
+		writel_relaxed(readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i)),
+			       vfe->base + VFE_BUS_IRQ_CLEAR(i));
+	wmb();
+	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+
+	writel_relaxed(readl_relaxed(vfe->base + VFE_IRQ_STATUS_0),
+		       vfe->base + VFE_IRQ_CLEAR_0);
+	writel_relaxed(readl_relaxed(vfe->base + VFE_IRQ_STATUS_1),
+		       vfe->base + VFE_IRQ_CLEAR_1);
+	wmb();
+	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
+	writel_relaxed(MASK_0_RESET_ACK, vfe->base + VFE_IRQ_MASK_0);
 
 	/* Make sure IRQ mask has been written before resetting */
 	wmb();
@@ -241,16 +268,33 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	val = WM_STRIDE_DEFAULT_STRIDE;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
 
-	/* Enable WM */
-	val = 1 << WM_CFG_EN |
-	      MODE_MIPI_RAW << WM_CFG_MODE;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+	/* No dropped frames, one IRQ per frame */
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+
+	/* Clear the previous stream's latched completion before reusing a WM. */
+	writel_relaxed(STATUS1_WM_CLIENT_BUF_DONE(wm),
+		       vfe->base + VFE_BUS_IRQ_CLEAR(1));
+	wmb();
+	writel(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
+	vfe_reg_set(vfe, VFE_BUS_IRQ_MASK(1), STATUS1_WM_CLIENT_BUF_DONE(wm));
+
+	/* Ensure WM configuration completes before buffer enqueue */
+	wmb();
 }
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
-	/* Disable WM */
+	const u32 done = STATUS1_WM_CLIENT_BUF_DONE(wm);
+	u32 mask = readl_relaxed(vfe->base + VFE_BUS_IRQ_MASK(1));
+
+	writel_relaxed(mask & ~done, vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
+	writel_relaxed(done, vfe->base + VFE_BUS_IRQ_CLEAR(1));
+	wmb();
+	writel(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 }
 
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
@@ -262,6 +306,10 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+	/* Ensure IMAGE_ADDR and FRAME_INC land before enabling WM_CFG */
+	wmb();
+	writel_relaxed((1 << WM_CFG_EN) | (MODE_MIPI_RAW << WM_CFG_MODE),
+		       vfe->base + VFE_BUS_WM_CFG(wm));
 }
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
@@ -289,7 +337,7 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 	vfe_reg_set(vfe, VFE_IRQ_MASK_1, ~0u);
 
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(0));
-	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(1));
+	writel_relaxed(~(u32)GENMASK(19, 0), vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
 
@@ -328,7 +376,7 @@ static void vfe_violation_read(struct vfe_device *vfe)
 static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
-	u32 status0, status1, vfe_bus_status[VFE_LINE_NUM_MAX];
+	u32 status0, status1, vfe_bus_status[VFE_BUS_IRQ_BANKS];
 	int i, wm;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
@@ -337,7 +385,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+	for (i = 0; i < VFE_BUS_IRQ_BANKS; i++) {
 		vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
 		writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
 	}
@@ -363,6 +411,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
 			vfe->isr_ops.comp_done(vfe, i);
 
+	vfe_bus_status[1] &= readl_relaxed(vfe->base + VFE_BUS_IRQ_MASK(1));
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++)
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
 			vfe->isr_ops.wm_done(vfe, wm);
@@ -467,52 +516,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
-	struct camss_buffer *ready_buf;
-	struct vfe_output *output;
-	unsigned long flags;
-	u32 index;
-	u64 ts = ktime_get_ns();
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Received wm done for unmapped index\n");
-		goto out_unlock;
-	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
-
-	ready_buf = output->buf[0];
-	if (!ready_buf) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Missing ready buf %d!\n", output->state);
-		goto out_unlock;
-	}
-
-	ready_buf->vb.vb2_buf.timestamp = ts;
-	ready_buf->vb.sequence = output->sequence++;
-
-	index = 0;
-	output->buf[0] = output->buf[1];
-	if (output->buf[0])
-		index = 1;
-
-	output->buf[index] = vfe_buf_get_pending(output);
-
-	if (output->buf[index])
-		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
-		output->gen2.active_num--;
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-
-	return;
-
-out_unlock:
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	vfe_buf_done(vfe, wm);
 }
 
 static const struct vfe_isr_ops vfe_isr_ops_170 = {

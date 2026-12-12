@@ -44,6 +44,7 @@ struct qcom_pdm_data {
 	refcount_t refcnt;
 	struct qmi_handle handle;
 	struct list_head services;
+	bool explicit_empty_list;
 };
 
 static DEFINE_MUTEX(qcom_pdm_mutex); /* protects __qcom_pdm_data */
@@ -172,6 +173,7 @@ static void qcom_pdm_get_domain_list(struct qmi_handle *qmi,
 
 	rsp->total_domains_valid = true;
 	rsp->total_domains = 0;
+	rsp->domain_list_valid = data->explicit_empty_list;
 
 	mutex_lock(&qcom_pdm_mutex);
 
@@ -507,6 +509,16 @@ static const struct qcom_pdm_domain_data *sm8150_domains[] = {
 	NULL,
 };
 
+/* Sony's modem firmware also advertises the PDR service on root_pd. */
+static const struct qcom_pdm_domain_data *sony_bahamut_domains[] = {
+	&adsp_audio_pd,
+	&adsp_root_pd,
+	&cdsp_root_pd,
+	&mpss_root_pd_gps_pdr,
+	&mpss_wlan_pd,
+	NULL,
+};
+
 static const struct qcom_pdm_domain_data *sm8250_domains[] = {
 	&adsp_audio_pd,
 	&adsp_root_pd,
@@ -587,6 +599,7 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
 	{ .compatible = "qcom,sm8750", .data = sm8550_domains, },
 	{ .compatible = "qcom,x1e80100", .data = x1e80100_domains, },
 	{ .compatible = "qcom,x1p42100", .data = x1e80100_domains, },
+	{ .compatible = "sony,bahamut-generic", .data = sony_bahamut_domains, },
 	{},
 };
 
@@ -630,6 +643,8 @@ static struct qcom_pdm_data *qcom_pdm_start(void)
 		return ERR_PTR(-ENOMEM);
 
 	INIT_LIST_HEAD(&data->services);
+	/* The Kumano modem queries policy services that have no domains. */
+	data->explicit_empty_list = domains == sony_bahamut_domains;
 
 	ret = qmi_handle_init(&data->handle, SERVREG_GET_DOMAIN_LIST_REQ_MAX_LEN,
 			      NULL, qcom_pdm_msg_handlers);

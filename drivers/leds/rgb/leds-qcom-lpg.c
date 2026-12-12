@@ -381,8 +381,11 @@ static int lpg_lut_store(struct lpg *lpg, struct led_pattern *pattern,
 
 		ret = regmap_bulk_write(lpg->map, lpg->lut_base + LPG_LUT_REG(idx + i),
 					&val, sizeof(val));
-		if (ret)
+		if (ret) {
+			dev_err(lpg->dev, "LPG LUT write failed reg=%#x status=%d\n",
+				lpg->lut_base + LPG_LUT_REG(idx + i), ret);
 			return ret;
+		}
 	}
 
 	bitmap_set(lpg->lut_bitmap, idx, len);

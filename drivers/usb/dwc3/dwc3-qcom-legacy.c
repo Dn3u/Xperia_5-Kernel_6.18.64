@@ -73,6 +73,8 @@ struct dwc3_qcom_port {
 struct dwc3_qcom {
 	struct device		*dev;
 	void __iomem		*qscratch_base;
+	struct phy		*late_usb3_phy;
+	bool			late_usb3_active;
 	struct platform_device	*dwc3;
 	struct clk		**clks;
 	int			num_clocks;
@@ -700,6 +702,57 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 	return 0;
 }
 
+static int dwc3_qcom_prepare_gadget(struct dwc3 *dwc)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+	int ret;
+
+	if (qcom->late_usb3_active)
+		return 0;
+
+	ret = phy_init(qcom->late_usb3_phy);
+	if (ret)
+		return ret;
+	ret = phy_power_on(qcom->late_usb3_phy);
+	if (ret) {
+		phy_exit(qcom->late_usb3_phy);
+		return ret;
+	}
+
+	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG, PIPE_UTMI_CLK_DIS);
+	usleep_range(100, 1000);
+	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	usleep_range(100, 1000);
+	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG, PIPE_UTMI_CLK_DIS);
+	qcom->late_usb3_active = true;
+	return 0;
+}
+
+static void dwc3_qcom_unprepare_gadget(struct dwc3 *dwc)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+
+	if (!qcom->late_usb3_active)
+		return;
+
+	dwc3_qcom_select_utmi_clk(qcom);
+	phy_power_off(qcom->late_usb3_phy);
+	phy_exit(qcom->late_usb3_phy);
+	qcom->late_usb3_active = false;
+	dwc->maximum_speed = USB_SPEED_HIGH;
+}
+
+static struct dwc3_glue_ops dwc3_qcom_late_usb3_ops = {
+	.prepare_gadget = dwc3_qcom_prepare_gadget,
+	.unprepare_gadget = dwc3_qcom_unprepare_gadget,
+};
+
+static const struct of_dev_auxdata dwc3_qcom_late_usb3_data[] = {
+	OF_DEV_AUXDATA("snps,dwc3", 0xa600000, NULL, &dwc3_qcom_late_usb3_ops),
+	{ }
+};
+
 static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 {
 	struct dwc3_qcom	*qcom = platform_get_drvdata(pdev);
@@ -714,7 +767,8 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	ret = of_platform_populate(np, NULL, NULL, dev);
+	ret = of_platform_populate(np, NULL, qcom->late_usb3_phy ?
+				   dwc3_qcom_late_usb3_data : NULL, dev);
 	if (ret) {
 		dev_err(dev, "failed to register dwc3 core - %d\n", ret);
 		return ret;
@@ -792,6 +846,15 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 				"qcom,select-utmi-as-pipe-clk");
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
+
+	if (device_property_read_bool(dev, "qcom,late-superspeed")) {
+		qcom->late_usb3_phy = devm_phy_get(dev, "usb3");
+		if (IS_ERR(qcom->late_usb3_phy)) {
+			ret = dev_err_probe(dev, PTR_ERR(qcom->late_usb3_phy),
+					    "failed to get the late SuperSpeed PHY\n");
+			goto clk_disable;
+		}
+	}
 
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {

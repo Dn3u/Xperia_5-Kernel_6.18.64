@@ -3521,7 +3521,9 @@ int snd_soc_get_dai_id(struct device_node *ep)
 }
 EXPORT_SYMBOL_GPL(snd_soc_get_dai_id);
 
-int snd_soc_get_dlc(const struct of_phandle_args *args, struct snd_soc_dai_link_component *dlc)
+static int soc_get_dlc(const struct of_phandle_args *args,
+		       struct snd_soc_dai_link_component *dlc,
+		       struct device *name_owner)
 {
 	struct snd_soc_component *pos;
 	int ret = -EPROBE_DEFER;
@@ -3578,11 +3580,28 @@ int snd_soc_get_dlc(const struct of_phandle_args *args, struct snd_soc_dai_link_
 		break;
 	}
 
-	if (ret == 0)
+	/*
+	 * A card can survive component removal and reuse its link data when
+	 * the component returns. Copy names that belong to the component
+	 * before dropping the lock that protects its registration.
+	 */
+	if (!ret && name_owner && dlc->dai_name) {
+		dlc->dai_name = devm_kstrdup(name_owner, dlc->dai_name, GFP_KERNEL);
+		if (!dlc->dai_name)
+			ret = -ENOMEM;
+	}
+
+	if (!ret)
 		dlc->of_node = args->np;
 
 	mutex_unlock(&client_mutex);
 	return ret;
+}
+
+int snd_soc_get_dlc(const struct of_phandle_args *args,
+		    struct snd_soc_dai_link_component *dlc)
+{
+	return soc_get_dlc(args, dlc, NULL);
 }
 EXPORT_SYMBOL_GPL(snd_soc_get_dlc);
 
@@ -3729,9 +3748,18 @@ int snd_soc_of_get_dai_link_codecs(struct device *dev,
 
 	/* Parse the list */
 	for_each_link_codecs(dai_link, index, component) {
-		ret = snd_soc_of_get_dlc(of_node, NULL, component, index);
+		struct of_phandle_args args;
+
+		ret = of_parse_phandle_with_args(of_node, "sound-dai",
+						 "#sound-dai-cells", index, &args);
 		if (ret)
 			goto err;
+
+		ret = soc_get_dlc(&args, component, dev);
+		if (ret) {
+			of_node_put(args.np);
+			goto err;
+		}
 	}
 	return 0;
 err:

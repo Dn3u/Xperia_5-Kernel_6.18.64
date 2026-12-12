@@ -10,9 +10,12 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 
 #include "iris_core.h"
 #include "iris_ctrls.h"
+#include "iris_instance.h"
+#include "iris_state.h"
 #include "iris_vidc.h"
 
 static int iris_init_icc(struct iris_core *core)
@@ -60,14 +63,27 @@ static int iris_init_power_domains(struct iris_core *core)
 	if (ret < 0)
 		return ret;
 
-	ret =  devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data, &core->opp_pmdomain_tbl);
-	/* backwards compatibility for incomplete ABI SM8250 */
-	if (ret == -ENODEV &&
-	    of_device_is_compatible(core->dev->of_node, "qcom,sm8250-venus")) {
-		iris_opp_pd_data.num_pd_names--;
-		ret = devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data,
-						 &core->opp_pmdomain_tbl);
+	if (core->iris_platform_data->legacy_vpu5) {
+		struct dev_pm_domain_list *domains = core->pmdomain_tbl;
+
+		if (!domains)
+			return -ENODEV;
+
+		/*
+		 * Order system sleep against the VideoCC domains while
+		 * keeping the explicit runtime PM references in the VPU
+		 * clock and power sequence.
+		 */
+		for (i = 0; i < domains->num_pds; i++) {
+			domains->pd_links[i] = device_link_add(core->dev,
+							       domains->pd_devs[i],
+							       DL_FLAG_STATELESS);
+			if (!domains->pd_links[i])
+				return -ENODEV;
+		}
 	}
+
+	ret =  devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data, &core->opp_pmdomain_tbl);
 	if (ret < 0)
 		return ret;
 
@@ -153,57 +169,6 @@ static int iris_init_resources(struct iris_core *core)
 	return iris_init_resets(core);
 }
 
-static void iris_unreserve_iova_region(struct device *dev, struct dma_iova_state *iova_state)
-{
-	unsigned int i;
-
-	for (i = 0; dma_iova_size(&iova_state[i]); i++)
-		dma_iova_free(dev, &iova_state[i]);
-}
-
-static int iris_reserve_iova_region(struct device *dev, struct dma_iova_state **iova_state,
-				    unsigned long start, unsigned long size)
-{
-	unsigned long dma_limit = dev->bus_dma_limit;
-	unsigned long end, rem, chunk;
-	struct dma_iova_state *state;
-	unsigned int count = 0;
-	int ret = -ENOMEM;
-
-	state = devm_kcalloc(dev, BITS_PER_TYPE(dma_addr_t) + 1, sizeof(*state), GFP_KERNEL);
-	if (!state)
-		return ret;
-
-	end = start + size;
-	rem = end - max(start, PAGE_SIZE);
-	dev->bus_dma_limit = end - 1;
-
-	while (rem) {
-		chunk = min(end & -end, (u64)1 << (fls64(rem) - 1));
-
-		if (!dma_iova_try_alloc(dev, &state[count], 0, chunk))
-			goto err_free_iova;
-
-		if (state[count].addr != end - chunk || state[count].__size != chunk)
-			goto err_free_iova;
-
-		rem -= chunk;
-		end -= chunk;
-		count++;
-	}
-
-	*iova_state = state;
-	dev->bus_dma_limit = dma_limit;
-
-	return 0;
-
-err_free_iova:
-	iris_unreserve_iova_region(dev, state);
-	dev->bus_dma_limit = dma_limit;
-
-	return ret;
-}
-
 static int iris_register_video_device(struct iris_core *core, enum domain_type type)
 {
 	struct video_device *vdev;
@@ -232,11 +197,10 @@ static int iris_register_video_device(struct iris_core *core, enum domain_type t
 		goto err_vdev_release;
 	}
 
+	video_set_drvdata(vdev, core);
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_vdev_release;
-
-	video_set_drvdata(vdev, core);
 
 	return 0;
 
@@ -246,6 +210,8 @@ err_vdev_release:
 	return ret;
 }
 
+static void iris_system_resume_work(struct work_struct *work);
+
 static void iris_remove(struct platform_device *pdev)
 {
 	struct iris_core *core;
@@ -254,14 +220,16 @@ static void iris_remove(struct platform_device *pdev)
 	if (!core)
 		return;
 
+	/* Prevent recovery or idle work from requeueing during teardown. */
+	disable_work_sync(&core->system_resume_work);
+	disable_delayed_work_sync(&core->sys_error_handler);
+	disable_delayed_work_sync(&core->pc_work);
 	iris_core_deinit(core);
 
 	video_unregister_device(core->vdev_dec);
 	video_unregister_device(core->vdev_enc);
 
 	v4l2_device_unregister(&core->v4l2_dev);
-
-	iris_unreserve_iova_region(core->dev, core->iova_state);
 
 	mutex_destroy(&core->lock);
 }
@@ -271,8 +239,9 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	iris_core_deinit(core);
-	iris_core_init(core);
+	iris_core_recover(core);
+	/* This power-cycle already recovered the core; drop any pending flag. */
+	WRITE_ONCE(core->recovery_pending, false);
 }
 
 static int iris_probe(struct platform_device *pdev)
@@ -296,7 +265,9 @@ static int iris_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&core->instances);
+	INIT_WORK(&core->system_resume_work, iris_system_resume_work);
 	INIT_DELAYED_WORK(&core->sys_error_handler, iris_sys_error_handler);
+	INIT_DELAYED_WORK(&core->pc_work, iris_pc_handler);
 
 	core->reg_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(core->reg_base))
@@ -309,11 +280,11 @@ static int iris_probe(struct platform_device *pdev)
 	core->iris_platform_data = of_device_get_match_data(core->dev);
 
 	ret = devm_request_threaded_irq(core->dev, core->irq, iris_hfi_isr,
-					iris_hfi_isr_handler,
-					IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
-					"iris", core);
+					iris_hfi_isr_handler, IRQF_TRIGGER_HIGH, "iris", core);
 	if (ret)
 		return ret;
+
+	disable_irq_nosync(core->irq);
 
 	iris_init_ops(core);
 	core->iris_platform_data->init_hfi_command_ops(core);
@@ -325,14 +296,34 @@ static int iris_probe(struct platform_device *pdev)
 
 	iris_session_init_caps(core);
 
-	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
-				       IRIS_NP_RESERVE_IOVA_SIZE);
+	platform_set_drvdata(pdev, core);
+
+	dma_mask = core->iris_platform_data->dma_mask;
+
+	ret = dma_set_mask_and_coherent(dev, dma_mask);
 	if (ret)
 		return ret;
 
+	dma_set_max_seg_size(&pdev->dev, DMA_BIT_MASK(32));
+	dma_set_seg_boundary(&pdev->dev, DMA_BIT_MASK(32));
+
+	pm_runtime_set_autosuspend_delay(core->dev, AUTOSUSPEND_DELAY_VALUE);
+	pm_runtime_use_autosuspend(core->dev);
+	ret = devm_pm_runtime_enable(core->dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * Legacy VPU5 power collapse is driven by pc_work (idle-triggered), so
+	 * runtime PM must not also try to suspend the core.
+	 */
+	if (core->iris_platform_data->legacy_vpu5)
+		pm_runtime_forbid(core->dev);
+
+	/* Publish the nodes only when open and the PM callbacks are ready. */
 	ret = v4l2_device_register(dev, &core->v4l2_dev);
 	if (ret)
-		goto err_unresv_iova_region;
+		goto err_pm_allow;
 
 	ret = iris_register_video_device(core, DECODER);
 	if (ret)
@@ -342,33 +333,16 @@ static int iris_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_vdev_unreg_dec;
 
-	platform_set_drvdata(pdev, core);
-
-	dma_mask = core->iris_platform_data->dma_mask;
-
-	ret = dma_set_mask_and_coherent(dev, dma_mask);
-	if (ret)
-		goto err_vdev_unreg_enc;
-
-	dma_set_max_seg_size(&pdev->dev, DMA_BIT_MASK(32));
-	dma_set_seg_boundary(&pdev->dev, DMA_BIT_MASK(32));
-
-	pm_runtime_set_autosuspend_delay(core->dev, AUTOSUSPEND_DELAY_VALUE);
-	pm_runtime_use_autosuspend(core->dev);
-	ret = devm_pm_runtime_enable(core->dev);
-	if (ret)
-		goto err_vdev_unreg_enc;
 
 	return 0;
 
-err_vdev_unreg_enc:
-	video_unregister_device(core->vdev_enc);
 err_vdev_unreg_dec:
 	video_unregister_device(core->vdev_dec);
 err_v4l2_unreg:
 	v4l2_device_unregister(&core->v4l2_dev);
-err_unresv_iova_region:
-	iris_unreserve_iova_region(dev, core->iova_state);
+err_pm_allow:
+	if (core->iris_platform_data->legacy_vpu5)
+		pm_runtime_allow(core->dev);
 
 	return ret;
 }
@@ -403,6 +377,14 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 	if (core->state != IRIS_CORE_INIT)
 		goto exit;
 
+	/* Resume live VPU5 sessions after the system device resume phase. */
+	if (pm_suspend_target_state != PM_SUSPEND_ON &&
+	    core->iris_platform_data->legacy_vpu5 && core->vpu_suspended &&
+	    !list_empty(&core->instances)) {
+		core->system_resume_deferred = true;
+		goto exit;
+	}
+
 	ret = iris_hfi_pm_resume(core);
 	pm_runtime_mark_last_busy(core->dev);
 
@@ -412,7 +394,49 @@ exit:
 	return ret;
 }
 
+static void iris_system_resume_work(struct work_struct *work)
+{
+	struct iris_core *core = container_of(work, struct iris_core, system_resume_work);
+	struct device *dev = core->dev;
+	struct iris_inst *inst;
+	int ret;
+
+	mutex_lock(&core->lock);
+	if (!core->system_resume_deferred)
+		goto unlock;
+
+	core->system_resume_deferred = false;
+	if (core->state != IRIS_CORE_INIT || !core->vpu_suspended)
+		goto unlock;
+
+	ret = iris_hfi_pm_resume(core);
+	if (!ret) {
+		pm_runtime_mark_last_busy(dev);
+		goto unlock;
+	}
+
+	dev_err(dev, "failed to restore deferred video sessions: %d\n", ret);
+	core->state = IRIS_CORE_ERROR;
+	list_for_each_entry(inst, &core->instances, list)
+		iris_inst_change_state(inst, IRIS_INST_ERROR);
+	schedule_delayed_work(&core->sys_error_handler, msecs_to_jiffies(10));
+
+unlock:
+	mutex_unlock(&core->lock);
+}
+
+static void __maybe_unused iris_pm_complete(struct device *dev)
+{
+	struct iris_core *core = dev_get_drvdata(dev);
+
+	mutex_lock(&core->lock);
+	if (core->system_resume_deferred)
+		queue_work(system_freezable_wq, &core->system_resume_work);
+	mutex_unlock(&core->lock);
+}
+
 static const struct dev_pm_ops iris_pm_ops = {
+	.complete = pm_sleep_ptr(iris_pm_complete),
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(iris_pm_suspend, iris_pm_resume, NULL)
@@ -423,12 +447,14 @@ static const struct of_device_id iris_dt_match[] = {
 		.compatible = "qcom,qcs8300-iris",
 		.data = &qcs8300_data,
 	},
-#if (!IS_ENABLED(CONFIG_VIDEO_QCOM_VENUS))
 	{
 		.compatible = "qcom,sm8250-venus",
 		.data = &sm8250_data,
 	},
-#endif
+	{
+		.compatible = "qcom,sm8150-iris",
+		.data = &sm8150_data,
+	},
 	{
 		.compatible = "qcom,sm8550-iris",
 		.data = &sm8550_data,
@@ -436,10 +462,6 @@ static const struct of_device_id iris_dt_match[] = {
 	{
 		.compatible = "qcom,sm8650-iris",
 		.data = &sm8650_data,
-	},
-	{
-		.compatible = "qcom,sm8750-iris",
-		.data = &sm8750_data,
 	},
 	{ },
 };
@@ -458,3 +480,4 @@ static struct platform_driver qcom_iris_driver = {
 module_platform_driver(qcom_iris_driver);
 MODULE_DESCRIPTION("Qualcomm iris video driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");

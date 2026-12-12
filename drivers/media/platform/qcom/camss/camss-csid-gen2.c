@@ -7,10 +7,14 @@
  * Copyright (C) 2020 Linaro Ltd.
  */
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/of.h>
+
+#include <media/mipi-csi2.h>
 
 #include "camss-csid.h"
 #include "camss-csid-gen2.h"
@@ -183,6 +187,8 @@ static void __csid_configure_rx(struct csid_device *csid,
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
 	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
+	if (phy->cphy)
+		val |= BIT(CSI2_RX_CFG0_PHY_TYPE_SEL);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG0);
 
 	val = 1 << CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;
@@ -253,6 +259,57 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
 	writel_relaxed(val, csid->base + CSID_TPG_CTRL);
 }
 
+static bool csid_get_aux_entry(struct csid_device *csid,
+			       struct v4l2_mbus_frame_desc_entry *entry)
+{
+	struct v4l2_mbus_frame_desc desc = {};
+	struct media_pad *sink = &csid->pads[MSM_CSID_PAD_SINK];
+	struct media_pad *aux = &csid->pads[MSM_CSID_PAD_FIRST_SRC + 1];
+	struct media_pad *source;
+	unsigned int i;
+
+	if (csid->camss->res->version != CAMSS_8150 ||
+	    csid->testgen.enabled ||
+	    !of_machine_is_compatible("sony,bahamut-generic"))
+		return false;
+
+	/* The default formats are set before media entity pads are initialized. */
+	if (!sink->entity || !aux->entity || !media_pad_remote_pad_first(aux))
+		return false;
+
+	source = media_pad_remote_pad_first(sink);
+	if (!source || !is_media_entity_v4l2_subdev(source->entity))
+		return false;
+
+	if (v4l2_subdev_call(media_entity_to_v4l2_subdev(source->entity),
+			     pad, get_frame_desc, source->index, &desc) ||
+	    desc.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return false;
+
+	for (i = 0; i < desc.num_entries; i++) {
+		if (desc.entry[i].stream != 1 ||
+		    desc.entry[i].pixelcode != MEDIA_BUS_FMT_META_8)
+			continue;
+
+		*entry = desc.entry[i];
+		return true;
+	}
+
+	return false;
+}
+
+unsigned int csid_main_aux_height(struct csid_device *csid)
+{
+	struct v4l2_mbus_frame_desc_entry entry;
+
+	if (!csid_get_aux_entry(csid, &entry) ||
+	    entry.bus.csi2.dt != MIPI_CSI2_DT_EMBEDDED_8B)
+		return 0;
+
+	/* IMX563 emits 5040 bytes per embedded line at the active mode. */
+	return entry.length / 5040;
+}
+
 static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
 {
 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
@@ -275,13 +332,20 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	 * CID   : VC 3:0 << 2 | DT_ID 1:0
 	 */
 	u8 dt_id = port & 0x03;
+	u8 data_type = format->data_type;
+	struct v4l2_mbus_frame_desc_entry entry;
+
+	if (port == 1 && csid_get_aux_entry(csid, &entry)) {
+		vc = entry.bus.csi2.vc;
+		data_type = entry.bus.csi2.dt;
+	}
 
 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
 	/* note: for non-RDI path, this should be format->decode_format */
 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+	val |= data_type << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
@@ -318,22 +382,82 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CTRL(port));
 
 	val = readl_relaxed(csid->base + CSID_RDI_CFG0(port));
-	val |=  enable << RDI_CFG0_ENABLE;
+	if (enable)
+		val |= BIT(RDI_CFG0_ENABLE);
+	else
+		val &= ~BIT(RDI_CFG0_ENABLE);
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
+}
+
+bool csid_aux_raw10_output(struct csid_device *csid, unsigned int port)
+{
+	struct v4l2_mbus_frame_desc_entry entry;
+
+	return port == 1 && csid_get_aux_entry(csid, &entry) &&
+	       entry.bus.csi2.dt == MIPI_CSI2_DT_RAW10;
+}
+
+static bool csid_has_aux_stream(struct csid_device *csid)
+{
+	struct v4l2_mbus_frame_desc_entry entry;
+
+	return csid_get_aux_entry(csid, &entry);
+}
+
+void csid_aux_branch(struct csid_device *csid, unsigned int rdi, bool enable,
+		      bool running)
+{
+	u32 val, eof;
+	void __iomem *eof_reg;
+
+	if (!csid_has_aux_stream(csid) || rdi > 1)
+		return;
+
+	if (enable) {
+		csid->phase_active_rdi |= BIT(rdi);
+		if (running) {
+			__csid_configure_rdi_stream(csid, 1, rdi,
+						    csid_aux_raw10_output(csid, rdi));
+			__csid_ctrl_rdi(csid, 1, rdi);
+		}
+		return;
+	}
+
+	if (!(csid->phase_active_rdi & BIT(rdi)))
+		return;
+	csid->phase_active_rdi &= ~BIT(rdi);
+	if (!running)
+		return;
+
+	/* Keep the write master and its buffers live through the last frame. */
+	eof_reg = csid->base + 0x3a0 + 0x100 * rdi;
+	eof = readl_relaxed(eof_reg);
+	__csid_ctrl_rdi(csid, 0, rdi);
+	readl_poll_timeout(eof_reg, val, val != eof, 250, 45000);
+
+	val = readl_relaxed(csid->base + CSID_RDI_CFG0(rdi));
+	val &= ~BIT(RDI_CFG0_ENABLE);
+	writel(val, csid->base + CSID_RDI_CFG0(rdi));
+	readl(csid->base + CSID_RDI_CFG0(rdi));
+	fsleep(2000);
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
+	u32 paths = csid_has_aux_stream(csid) ? csid->phase_active_rdi :
+		    csid->phy.en_vc;
 	u8 i;
 
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
-		if (csid->phy.en_vc & BIT(i)) {
+		if (paths & BIT(i)) {
+			bool phase_rdi = csid_aux_raw10_output(csid, i);
+
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
 
-			__csid_configure_rdi_stream(csid, enable, i, 0);
+			__csid_configure_rdi_stream(csid, enable, i, phase_rdi);
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}

@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 #include <linux/idr.h>
 #include <linux/string.h>
+#include <linux/vmalloc.h>
 #include <net/sock.h>
 #include <linux/workqueue.h>
 #include <trace/events/sock.h>
@@ -407,7 +408,7 @@ static void qmi_invoke_handler(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	if (!handler->fn)
 		return;
 
-	dest = kzalloc(handler->decoded_size, GFP_KERNEL);
+	dest = kvzalloc(handler->decoded_size, GFP_KERNEL);
 	if (!dest)
 		return;
 
@@ -417,7 +418,7 @@ static void qmi_invoke_handler(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	else
 		handler->fn(qmi, sq, txn, dest);
 
-	kfree(dest);
+	kvfree(dest);
 }
 
 /**

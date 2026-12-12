@@ -74,6 +74,7 @@
 enum qca_flags {
 	QCA_IBS_DISABLED,
 	QCA_DROP_VENDOR_EVENT,
+	QCA_WCN3998_POWER_PULSE_RX,
 	QCA_SUSPENDING,
 	QCA_MEMDUMP_COLLECTION,
 	QCA_HW_ERROR_EVENT,
@@ -1212,6 +1213,18 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
 
+	/* WCN3998 can report the baud rate change after the first EDL
+	 * request is queued. Do not let that event complete the request.
+	 */
+	if (qca_soc_type(hu) == QCA_WCN3998 &&
+	    test_bit(QCA_IBS_DISABLED, &qca->flags) &&
+	    skb->len == HCI_EVENT_HDR_SIZE + 2 &&
+	    skb->data[0] == HCI_EV_VENDOR && skb->data[1] == 2 &&
+	    skb->data[2] == EDL_SET_BAUDRATE_RSP_EVT) {
+		kfree_skb(skb);
+		return 0;
+	}
+
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
 		struct hci_event_hdr *hdr = (void *)skb->data;
 
@@ -1281,6 +1294,12 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
+
+	if (test_bit(QCA_WCN3998_POWER_PULSE_RX, &qca->flags)) {
+		kfree_skb(qca->rx_skb);
+		qca->rx_skb = NULL;
+		return count;
+	}
 
 	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
@@ -1401,6 +1420,8 @@ static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
 
 static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 {
+	struct qca_data *qca = hu->priv;
+	bool discard_rx = on && qca_soc_type(hu) == QCA_WCN3998;
 	int timeout = CMD_TRANS_TIMEOUT;
 	int ret;
 	u8 cmd = on ? QCA_WCN3990_POWERON_PULSE : QCA_WCN3990_POWEROFF_PULSE;
@@ -1417,12 +1438,16 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	 */
 	bt_dev_dbg(hu->hdev, "sending power pulse %02x to controller", cmd);
 
+	/* WCN3998 can send non-H4 bytes while the controller powers on. */
+	if (discard_rx)
+		set_bit(QCA_WCN3998_POWER_PULSE_RX, &qca->flags);
+
 	serdev_device_write_flush(hu->serdev);
 	hci_uart_set_flow_control(hu, true);
 	ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
 	if (ret < 0) {
 		bt_dev_err(hu->hdev, "failed to send power pulse %02x", cmd);
-		return ret;
+		goto out;
 	}
 
 	serdev_device_wait_until_sent(hu->serdev, timeout);
@@ -1434,7 +1459,12 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	else
 		usleep_range(1000, 10000);
 
-	return 0;
+	ret = 0;
+out:
+	if (discard_rx)
+		clear_bit(QCA_WCN3998_POWER_PULSE_RX, &qca->flags);
+
+	return ret;
 }
 
 static unsigned int qca_get_speed(struct hci_uart *hu,
@@ -2077,7 +2107,10 @@ out:
 	else
 		hu->hdev->set_bdaddr = qca_set_bdaddr;
 
-	if (qcadev && qcadev->support_hfp_hw_offload)
+	/* Bahamut has a dedicated SLIMbus path to the Bluetooth controller. */
+	if (qcadev && (qcadev->support_hfp_hw_offload ||
+		       (soc_type == QCA_WCN3998 &&
+			of_machine_is_compatible("sony,bahamut-generic"))))
 		qca_configure_hfp_offload(hdev);
 
 	qca->fw_version = le16_to_cpu(ver.patch_ver);

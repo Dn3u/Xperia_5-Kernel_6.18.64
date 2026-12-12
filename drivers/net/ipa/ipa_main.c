@@ -8,6 +8,8 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/iommu.h>
+#include <linux/of_platform.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
@@ -17,6 +19,7 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/soc/qcom/mdt_loader.h>
 
+#include "gsi_reg.h"
 #include "ipa.h"
 #include "ipa_cmd.h"
 #include "ipa_data.h"
@@ -317,7 +320,7 @@ ipa_hardware_config_qsb(struct ipa *ipa, const struct ipa_data *data)
 		val |= reg_encode(reg, GEN_QMB_0_MAX_READS_BEATS,
 				  data0->max_reads_beats);
 	if (data->qsb_count > 1) {
-		val = reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
+		val |= reg_encode(reg, GEN_QMB_1_MAX_READS, data1->max_reads);
 		if (ipa->version >= IPA_VERSION_4_0)
 			val |= reg_encode(reg, GEN_QMB_1_MAX_READS_BEATS,
 					  data1->max_reads_beats);
@@ -646,6 +649,10 @@ static const struct of_device_id ipa_match[] = {
 		.data		= &ipa_data_v3_5_1,
 	},
 	{
+		.compatible	= "qcom,sm8150-ipa",
+		.data		= &ipa_data_v4_1,
+	},
+	{
 		.compatible	= "qcom,sc7180-ipa",
 		.data		= &ipa_data_v4_2,
 	},
@@ -783,6 +790,61 @@ out_self:
  * the GSI layer and signals it has finished by sending an SMP2P interrupt
  * to the AP; this triggers the start if IPA setup.
  */
+/* The IPA core clock is already held by the caller. */
+static u32 ipa_gsi_status(struct ipa *ipa)
+{
+	struct gsi *gsi = &ipa->gsi;
+	const struct reg *reg = gsi_reg(gsi, GSI_STATUS);
+
+	return ioread32(gsi->virt + reg_offset(reg));
+}
+
+static int ipa_reset_inherited_gsi(struct ipa *ipa)
+{
+	const struct reg *reg = gsi_reg(&ipa->gsi, GSI_STATUS);
+	u32 status = ipa_gsi_status(ipa);
+	int ret;
+
+	dev_info(ipa->dev, "x5-ipa-pas: pre-config GSI status=%#x\n", status);
+	if (!(status & reg_bit(reg, ENABLED)))
+		return 0;
+
+	/* Tear down the previous boot's IPA firmware before starting this one. */
+	ret = qcom_scm_pas_shutdown(IPA_PAS_ID);
+	status = ipa_gsi_status(ipa);
+	dev_info(ipa->dev, "x5-ipa-pas: shutdown ret=%d GSI status=%#x\n",
+		 ret, status);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static int ipa_uc_require_mapping(struct device *dev)
+{
+	struct platform_device *uc;
+	struct device_node *node;
+	struct device_link *link;
+
+	if (!of_property_present(dev->of_node, "qcom,uc"))
+		return 0;
+
+	node = of_parse_phandle(dev->of_node, "qcom,uc", 0);
+	if (!node)
+		return -EINVAL;
+	uc = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!uc)
+		return -EPROBE_DEFER;
+
+	link = device_link_add(dev, &uc->dev, DL_FLAG_AUTOPROBE_CONSUMER);
+	put_device(&uc->dev);
+	if (!link)
+		return -EINVAL;
+
+	return READ_ONCE(link->status) == DL_STATE_CONSUMER_PROBE ? 0 : -EPROBE_DEFER;
+}
+
 static int ipa_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -806,6 +868,10 @@ static int ipa_probe(struct platform_device *pdev)
 		dev_err(dev, "modem_route_count cannot be zero\n");
 		return -EINVAL;
 	}
+
+	ret = ipa_uc_require_mapping(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "waiting for IPA uC SMMU mapping\n");
 
 	loader = ipa_firmware_loader(dev);
 	if (loader == IPA_LOADER_INVALID)
@@ -879,6 +945,12 @@ static int ipa_probe(struct platform_device *pdev)
 	if (WARN_ON(ret < 0))
 		goto err_power_put;
 
+	if (ipa->version == IPA_VERSION_4_1 && loader == IPA_LOADER_SELF) {
+		ret = ipa_reset_inherited_gsi(ipa);
+		if (ret)
+			goto err_power_put;
+	}
+
 	ret = ipa_config(ipa, data);
 	if (ret)
 		goto err_power_put;
@@ -896,6 +968,9 @@ static int ipa_probe(struct platform_device *pdev)
 		ret = ipa_firmware_load(dev);
 		if (ret)
 			goto err_deconfig;
+		if (ipa->version == IPA_VERSION_4_1)
+			dev_info(dev, "x5-ipa-pas: authenticated GSI status=%#x\n",
+				 ipa_gsi_status(ipa));
 	} /* Otherwise loader == IPA_LOADER_SKIP */
 
 	/* GSI firmware is loaded; proceed to setup */
@@ -1014,7 +1089,79 @@ static struct platform_driver ipa_driver = {
 	},
 };
 
-module_platform_driver(ipa_driver);
+/* The counter is MMIO and is exposed only to the IPA uC stream. */
+static void ipa_uc_counter_unmap(void *data)
+{
+	struct platform_device *pdev = data;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(&pdev->dev);
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+
+	if (domain && iommu_unmap(domain, res->start, resource_size(res)) != resource_size(res))
+		dev_warn(&pdev->dev, "short IPA uC counter unmap\n");
+}
+
+static int ipa_uc_counter_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
+	struct resource *res;
+	phys_addr_t address;
+	int ret;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x0c220000 || resource_size(res) != 0x4000)
+		return -EINVAL;
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !domain->pgsize_bitmap)
+		return dev_err_probe(dev, -ENODEV, "no translated IPA uC domain\n");
+
+	ret = iommu_map(domain, res->start, res->start, resource_size(res),
+			IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO | IOMMU_NOEXEC,
+			GFP_KERNEL);
+	if (ret)
+		return dev_err_probe(dev, ret, "mapping IPA uC counter\n");
+	ret = devm_add_action_or_reset(dev, ipa_uc_counter_unmap, pdev);
+	if (ret)
+		return ret;
+
+	for (address = res->start; address <= res->end; address += SZ_4K)
+		if (iommu_iova_to_phys(domain, address) != address)
+			return dev_err_probe(dev, -EIO, "unexpected IPA uC counter translation\n");
+
+	dev_info(dev, "x5-ipa-counter: mapped and verified %pr in uC SMMU domain\n", res);
+	return 0;
+}
+
+static const struct of_device_id ipa_uc_counter_match[] = {
+	{ .compatible = "qcom,sm8150-ipa-uc" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, ipa_uc_counter_match);
+
+static struct platform_driver ipa_uc_counter_driver = {
+	.probe = ipa_uc_counter_probe,
+	.driver = {
+		.name = "ipa-uc-counter",
+		.of_match_table = ipa_uc_counter_match,
+	},
+};
+
+static struct platform_driver * const ipa_drivers[] = {
+	&ipa_uc_counter_driver,
+	&ipa_driver,
+};
+
+static int __init ipa_drivers_init(void)
+{
+	return platform_register_drivers(ipa_drivers, ARRAY_SIZE(ipa_drivers));
+}
+module_init(ipa_drivers_init);
+
+static void __exit ipa_drivers_exit(void)
+{
+	platform_unregister_drivers(ipa_drivers, ARRAY_SIZE(ipa_drivers));
+}
+module_exit(ipa_drivers_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm IP Accelerator device driver");

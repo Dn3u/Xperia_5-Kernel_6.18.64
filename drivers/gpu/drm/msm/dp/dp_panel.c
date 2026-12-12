@@ -206,7 +206,7 @@ int msm_dp_panel_read_sink_caps(struct msm_dp_panel *msm_dp_panel,
 
 	drm_edid_free(msm_dp_panel->drm_edid);
 
-	msm_dp_panel->drm_edid = drm_edid_read_ddc(connector, &panel->aux->ddc);
+	msm_dp_panel->drm_edid = msm_dp_aux_read_edid(panel->aux, connector);
 
 	drm_edid_connector_update(connector, msm_dp_panel->drm_edid);
 
@@ -406,21 +406,22 @@ void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel)
 	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
 }
 
-static void msm_dp_panel_send_vsc_sdp(struct msm_dp_panel_private *panel, struct dp_sdp *vsc_sdp)
+static void msm_dp_panel_send_sdp(struct msm_dp_panel_private *panel,
+				   struct dp_sdp *sdp, u32 base)
 {
 	u32 header[2];
 	u32 val;
 	int i;
 
-	msm_dp_utils_pack_sdp_header(&vsc_sdp->sdp_header, header);
+	msm_dp_utils_pack_sdp_header(&sdp->sdp_header, header);
 
-	msm_dp_write_link(panel, MMSS_DP_GENERIC0_0, header[0]);
-	msm_dp_write_link(panel, MMSS_DP_GENERIC0_1, header[1]);
+	msm_dp_write_link(panel, base, header[0]);
+	msm_dp_write_link(panel, base + 4, header[1]);
 
-	for (i = 0; i < sizeof(vsc_sdp->db); i += 4) {
-		val = ((vsc_sdp->db[i]) | (vsc_sdp->db[i + 1] << 8) | (vsc_sdp->db[i + 2] << 16) |
-		       (vsc_sdp->db[i + 3] << 24));
-		msm_dp_write_link(panel, MMSS_DP_GENERIC0_2 + i, val);
+	for (i = 0; i < sizeof(sdp->db); i += 4) {
+		val = ((sdp->db[i]) | (sdp->db[i + 1] << 8) | (sdp->db[i + 2] << 16) |
+		       (sdp->db[i + 3] << 24));
+		msm_dp_write_link(panel, base + 8 + i, val);
 	}
 }
 
@@ -429,7 +430,7 @@ static void msm_dp_panel_update_sdp(struct msm_dp_panel_private *panel)
 	u32 hw_revision = panel->msm_dp_panel.hw_revision;
 
 	if (hw_revision >= DP_HW_VERSION_1_0 &&
-	    hw_revision < DP_HW_VERSION_1_2) {
+	    (hw_revision < DP_HW_VERSION_1_2 || panel->msm_dp_panel.color_needs_flush)) {
 		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, UPDATE_SDP);
 		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, 0x0);
 	}
@@ -445,13 +446,12 @@ void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sd
 	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
 	misc = msm_dp_read_link(panel, REG_DP_MISC1_MISC0);
 
-	cfg |= GEN0_SDP_EN;
-	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
+	msm_dp_panel_send_sdp(panel, vsc_sdp, MMSS_DP_GENERIC0_0);
 
 	cfg2 |= GENERIC0_SDPSIZE_VALID;
 	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
-
-	msm_dp_panel_send_vsc_sdp(panel, vsc_sdp);
+	cfg |= GEN0_SDP_EN;
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
 
 	/* indicates presence of VSC (BIT(6) of MISC1) */
 	misc |= DP_MISC1_VSC_SDP;
@@ -462,6 +462,42 @@ void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sd
 	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
 
 	msm_dp_panel_update_sdp(panel);
+}
+
+static void msm_dp_panel_set_hdr_sdp(struct msm_dp_panel *msm_dp_panel,
+				     bool enable)
+{
+	struct msm_dp_panel_private *panel =
+		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+	u32 cfg, cfg2;
+
+	if (msm_dp_panel->hw_revision < DP_HW_VERSION_1_0)
+		return;
+
+	cfg = msm_dp_read_link(panel, MMSS_DP_SDP_CFG);
+	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
+	if (enable) {
+		msm_dp_panel_send_sdp(panel, &msm_dp_panel->msm_dp_mode.color.hdr_sdp,
+				      MMSS_DP_VSCEXT_0);
+		cfg |= VSCEXT_SDP_EN;
+		cfg2 |= VSCEXT_SDPSIZE_VALID;
+	} else {
+		cfg &= ~VSCEXT_SDP_EN;
+		cfg2 &= ~VSCEXT_SDPSIZE_VALID;
+	}
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
+	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
+	msm_dp_panel_update_sdp(panel);
+}
+
+void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel)
+{
+	if (!msm_dp_panel->msm_dp_mode.color.hdr_enabled)
+		return;
+
+	msm_dp_panel_set_hdr_sdp(msm_dp_panel, false);
+	memset(&msm_dp_panel->msm_dp_mode.color, 0,
+	       sizeof(msm_dp_panel->msm_dp_mode.color));
 }
 
 void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel)
@@ -603,8 +639,14 @@ int msm_dp_panel_timing_cfg(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en)
 
 	msm_dp_write_p0(panel, MMSS_DP_INTF_CONFIG, reg);
 
-	if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
+	if (msm_dp_panel->msm_dp_mode.color.vsc_enabled)
+		msm_dp_panel_enable_vsc_sdp(msm_dp_panel,
+					   &msm_dp_panel->msm_dp_mode.color.vsc_sdp);
+	else if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
 		msm_dp_panel_setup_vsc_sdp_yuv_420(msm_dp_panel);
+
+	if (msm_dp_panel->msm_dp_mode.color.hdr_enabled)
+		msm_dp_panel_set_hdr_sdp(msm_dp_panel, true);
 
 	panel->panel_on = true;
 
@@ -641,9 +683,10 @@ int msm_dp_panel_init_panel_info(struct msm_dp_panel *msm_dp_panel)
 				drm_mode->clock);
 	drm_dbg_dp(panel->drm_dev, "bpp = %d\n", msm_dp_panel->msm_dp_mode.bpp);
 
-	msm_dp_panel->msm_dp_mode.bpp = msm_dp_panel_get_mode_bpp(msm_dp_panel, msm_dp_panel->msm_dp_mode.bpp,
-						      msm_dp_panel->msm_dp_mode.drm_mode.clock);
-
+	if (!msm_dp_panel->msm_dp_mode.color.vsc_enabled)
+		msm_dp_panel->msm_dp_mode.bpp =
+			msm_dp_panel_get_mode_bpp(msm_dp_panel, msm_dp_panel->msm_dp_mode.bpp,
+						  drm_mode->clock);
 	drm_dbg_dp(panel->drm_dev, "updated bpp = %d\n",
 				msm_dp_panel->msm_dp_mode.bpp);
 

@@ -719,8 +719,6 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 			return ret;
 		}
 
-		csid->phy.need_vc_update = true;
-
 		enable_irq(csid->irq);
 
 		ret = csid->res->hw_ops->reset(csid);
@@ -775,10 +773,7 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
-	if (csid->phy.need_vc_update) {
-		csid->res->hw_ops->configure_stream(csid, enable);
-		csid->phy.need_vc_update = false;
-	}
+	csid->res->hw_ops->configure_stream(csid, enable);
 
 	return 0;
 }
@@ -840,7 +835,7 @@ static void csid_try_format(struct csid_device *csid,
 
 		break;
 
-	case MSM_CSID_PAD_SRC:
+	default:
 		if (csid->testgen.nmodes == CSID_PAYLOAD_MODE_DISABLED ||
 		    csid->testgen_mode->cur.val == 0) {
 			/* Test generator is disabled, */
@@ -868,6 +863,21 @@ static void csid_try_format(struct csid_device *csid,
 			fmt->field = V4L2_FIELD_NONE;
 		}
 		break;
+	}
+
+	if (pad == MSM_CSID_PAD_FIRST_SRC + 1) {
+		unsigned int aux_height = csid_main_aux_height(csid);
+
+		if (aux_height) {
+			fmt->width = 4032;
+			fmt->height = aux_height;
+		}
+	}
+
+	/* The secondary RAW10 path carries packed RAW10 on VC1. */
+	if (pad == MSM_CSID_PAD_FIRST_SRC + 1 && csid_aux_raw10_output(csid, 1)) {
+		fmt->width = 128;
+		fmt->height = 736;
 	}
 
 	fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -1289,6 +1299,7 @@ static int csid_link_setup(struct media_entity *entity,
 		lane_cfg = &csiphy->cfg.csi2->lane_cfg;
 		csid->phy.lane_cnt = lane_cfg->num_data;
 		csid->phy.lane_assign = csid_get_lane_assign(lane_cfg);
+		csid->phy.cphy = csiphy->cfg.csi2->cphy;
 	}
 	/* Decide which virtual channels to enable based on which source pads are enabled */
 	if (local->flags & MEDIA_PAD_FL_SOURCE) {
@@ -1300,8 +1311,6 @@ static int csid_link_setup(struct media_entity *entity,
 			csid->phy.en_vc |= BIT(local->index - 1);
 		else
 			csid->phy.en_vc &= ~BIT(local->index - 1);
-
-		csid->phy.need_vc_update = true;
 
 		dev_dbg(dev, "%s: Enabled CSID virtual channels mask 0x%x\n",
 			__func__, csid->phy.en_vc);

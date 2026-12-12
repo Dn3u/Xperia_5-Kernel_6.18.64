@@ -27,6 +27,7 @@
 #include "dpu_hw_lm.h"
 #include "dpu_hw_ctl.h"
 #include "dpu_hw_dspp.h"
+#include "dpu_bahamut_pq.h"
 #include "dpu_crtc.h"
 #include "dpu_plane.h"
 #include "dpu_encoder.h"
@@ -787,29 +788,67 @@ static int _dpu_crtc_check_and_setup_lm_bounds(struct drm_crtc *crtc,
 	return 0;
 }
 
-static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
-		struct dpu_hw_pcc_cfg *cfg)
+static u32 dpu_pcc_coeff(const struct dpu_hw_dspp *dspp, u64 coefficient)
 {
-	struct drm_color_ctm *ctm;
+	if (dspp->cap->sblk->pcc.version == 0x40000)
+		return drm_color_ctm_s31_32_to_qm_n(coefficient, 3, 15) &
+		       GENMASK(17, 0);
 
-	memset(cfg, 0, sizeof(struct dpu_hw_pcc_cfg));
+	return CONVERT_S3_15(coefficient);
+}
 
-	ctm = (struct drm_color_ctm *)state->ctm->data;
+static void _dpu_crtc_get_pcc_coeff(const struct drm_color_ctm *ctm,
+		struct dpu_hw_dspp *dspp, struct dpu_hw_pcc_cfg *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
 
-	if (!ctm)
+	cfg->r.r = dpu_pcc_coeff(dspp, ctm->matrix[0]);
+	cfg->g.r = dpu_pcc_coeff(dspp, ctm->matrix[1]);
+	cfg->b.r = dpu_pcc_coeff(dspp, ctm->matrix[2]);
+
+	cfg->r.g = dpu_pcc_coeff(dspp, ctm->matrix[3]);
+	cfg->g.g = dpu_pcc_coeff(dspp, ctm->matrix[4]);
+	cfg->b.g = dpu_pcc_coeff(dspp, ctm->matrix[5]);
+
+	cfg->r.b = dpu_pcc_coeff(dspp, ctm->matrix[6]);
+	cfg->g.b = dpu_pcc_coeff(dspp, ctm->matrix[7]);
+	cfg->b.b = dpu_pcc_coeff(dspp, ctm->matrix[8]);
+
+	if (dspp->cap->sblk->pcc.version == 0x40000) {
+		/* PCC v4 groups coefficients by input, then by output. */
+		swap(cfg->r.g, cfg->g.r);
+		swap(cfg->r.b, cfg->b.r);
+		swap(cfg->g.b, cfg->b.g);
+	}
+}
+
+static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+		struct dpu_hw_gc_lut *gc_lut)
+{
+	struct drm_color_lut *lut;
+	int i;
+	u32 val_even, val_odd;
+
+	lut = (struct drm_color_lut *)state->gamma_lut->data;
+
+	if (!lut)
 		return;
 
-	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+	/* Pack 1024 10-bit entries in 512 32-bit registers */
+	for (i = 0; i < PGC_TBL_LEN; i++) {
+		val_even = drm_color_lut_extract(lut[i * 2].green, 10);
+		val_odd = drm_color_lut_extract(lut[i * 2 + 1].green, 10);
+		gc_lut->c0[i] = val_even | (val_odd << 16);
+		val_even = drm_color_lut_extract(lut[i * 2].blue, 10);
+		val_odd = drm_color_lut_extract(lut[i * 2 + 1].blue, 10);
+		gc_lut->c1[i] = val_even | (val_odd << 16);
+		val_even = drm_color_lut_extract(lut[i * 2].red, 10);
+		val_odd = drm_color_lut_extract(lut[i * 2 + 1].red, 10);
+		gc_lut->c2[i] = val_even | (val_odd << 16);
+	}
 
-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
-	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
-
-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
-	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
+	/* Disable 8-bit rounding mode */
+	gc_lut->flags = 0;
 }
 
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
@@ -818,6 +857,7 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
+	struct dpu_hw_gc_lut *gc_lut;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
 	int i;
@@ -830,19 +870,58 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
 
-		if (!dspp || !dspp->ops.setup_pcc)
+		if (!dspp)
 			continue;
 
-		if (!state->ctm) {
-			dspp->ops.setup_pcc(dspp, NULL);
-		} else {
-			_dpu_crtc_get_pcc_coeff(state, &cfg);
-			dspp->ops.setup_pcc(dspp, &cfg);
+		if (dspp->ops.setup_igc) {
+			const struct drm_color_lut *lut = state->degamma_lut ?
+				state->degamma_lut->data : NULL;
+
+			if (cstate->panel_color_mode == DPU_PANEL_COLOR_PQ)
+				lut = bahamut_pq_igc;
+			else if (cstate->panel_color_mode == DPU_PANEL_COLOR_WCG_SDR)
+				lut = bahamut_wcg_sdr_igc;
+			dspp->ops.setup_igc(dspp, lut);
+			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx,
+							   DPU_DSPP_IGC);
 		}
 
-		/* stage config flush mask */
-		ctl->ops.update_pending_flush_dspp(ctl,
-			mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+		if (dspp->ops.setup_pcc) {
+			if (cstate->panel_color_mode) {
+				_dpu_crtc_get_pcc_coeff(&bahamut_bt2020_to_p3, dspp, &cfg);
+				dspp->ops.setup_pcc(dspp, &cfg);
+			} else if (!state->ctm) {
+				dspp->ops.setup_pcc(dspp, NULL);
+			} else {
+				_dpu_crtc_get_pcc_coeff(state->ctm->data, dspp, &cfg);
+				dspp->ops.setup_pcc(dspp, &cfg);
+			}
+
+			/* stage config flush mask */
+			ctl->ops.update_pending_flush_dspp(ctl,
+				mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+		}
+
+		if (dspp->ops.setup_gc) {
+			if (cstate->panel_color_mode == DPU_PANEL_COLOR_PQ) {
+				dspp->ops.setup_gc(dspp, &bahamut_pq_gc);
+			} else if (cstate->panel_color_mode == DPU_PANEL_COLOR_WCG_SDR) {
+				dspp->ops.setup_gc(dspp, &bahamut_srgb_gc);
+			} else if (!state->gamma_lut) {
+				dspp->ops.setup_gc(dspp, NULL);
+			} else {
+				gc_lut = kzalloc(sizeof(*gc_lut), GFP_KERNEL);
+				if (!gc_lut)
+					continue;
+				_dpu_crtc_get_gc_lut(state, gc_lut);
+				dspp->ops.setup_gc(dspp, gc_lut);
+				kfree(gc_lut);
+			}
+
+			/* stage config flush mask */
+			ctl->ops.update_pending_flush_dspp(ctl,
+				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
+		}
 	}
 }
 
@@ -1340,7 +1419,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	 *
 	 * If DSC is enabled, use 2 LMs for 2:2:1 topology
 	 *
-	 * Add dspps to the reservation requirements if ctm is requested
+	 * Reserve DSPPs when the CRTC uses color management
 	 *
 	 * Only hardcode num_lm to 2 for cases where num_intf == 2 and CWB is not
 	 * enabled. This is because in cases where CWB is enabled, num_intf will
@@ -1360,7 +1439,16 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm || crtc_state->gamma_lut || crtc_state->degamma_lut ||
+	    to_dpu_crtc_state(crtc_state)->panel_color_mode)
+		topology.num_dspp = topology.num_lm;
+	/*
+	 * MSM forces a modeset when CTM is cleared. Keep the SM8150 DSPP
+	 * in this commit so the flush can disable the old color stages.
+	 */
+	else if (dpu_kms->catalog == &dpu_sm8150_cfg &&
+		 crtc_state->color_mgmt_changed &&
+		 to_dpu_crtc_state(crtc_state)->mixers[0].hw_dspp)
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1417,8 +1505,8 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 
 		cstate->mixers[i].hw_lm = to_dpu_hw_mixer(hw_lm[i]);
 		cstate->mixers[i].lm_ctl = to_dpu_hw_ctl(hw_ctl[ctl_idx]);
-		if (i < num_dspp)
-			cstate->mixers[i].hw_dspp = to_dpu_hw_dspp(hw_dspp[i]);
+		cstate->mixers[i].hw_dspp =
+			i < num_dspp ? to_dpu_hw_dspp(hw_dspp[i]) : NULL;
 	}
 
 	cstate->num_mixers = num_lm;
@@ -1456,6 +1544,63 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static int dpu_crtc_check_panel_color(struct drm_crtc_state *crtc_state,
+				      struct drm_atomic_state *state)
+{
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc_state);
+	struct drm_connector_state *old_conn, *new_conn;
+	struct drm_crtc *crtc = crtc_state->crtc;
+	struct drm_connector *conn;
+	enum dpu_panel_color_mode mode = cstate->panel_color_mode;
+	int i;
+
+	for_each_oldnew_connector_in_state(state, conn, old_conn, new_conn, i) {
+		const struct hdr_output_metadata *hdr;
+
+		if (conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+		    !conn->colorspace_property ||
+		    (new_conn->crtc != crtc && old_conn->crtc != crtc))
+			continue;
+
+		mode = DPU_PANEL_COLOR_DEFAULT;
+		if (new_conn->crtc != crtc)
+			continue;
+
+		if (new_conn->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB) {
+			if (new_conn->colorspace != DRM_MODE_COLORIMETRY_DEFAULT ||
+			    new_conn->hdr_output_metadata)
+				return -EINVAL;
+			continue;
+		}
+		if (!new_conn->hdr_output_metadata) {
+			mode = DPU_PANEL_COLOR_WCG_SDR;
+			continue;
+		}
+		if (new_conn->hdr_output_metadata->length != sizeof(*hdr))
+			return -EINVAL;
+
+		hdr = new_conn->hdr_output_metadata->data;
+		if (hdr->metadata_type != HDMI_STATIC_METADATA_TYPE1 ||
+		    hdr->hdmi_metadata_type1.metadata_type != HDMI_STATIC_METADATA_TYPE1 ||
+		    hdr->hdmi_metadata_type1.eotf != HDMI_EOTF_SMPTE_ST2084)
+			return -EINVAL;
+		mode = DPU_PANEL_COLOR_PQ;
+	}
+
+	if (!crtc_state->enable)
+		mode = DPU_PANEL_COLOR_DEFAULT;
+
+	if (mode != DPU_PANEL_COLOR_DEFAULT &&
+	    (crtc_state->degamma_lut || crtc_state->ctm ||
+	     crtc_state->gamma_lut || hweight32(crtc_state->connector_mask) != 1))
+		return -EINVAL;
+	if (mode != cstate->panel_color_mode)
+		crtc_state->color_mgmt_changed = true;
+	cstate->panel_color_mode = mode;
+
+	return 0;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_state *state)
 {
@@ -1471,8 +1616,28 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	/* don't reallocate resources if only ACTIVE has beeen changed */
-	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
+	if (crtc_state->degamma_lut &&
+	    crtc_state->degamma_lut->length !=
+			DPU_DEGAMMA_LUT_SIZE * sizeof(struct drm_color_lut))
+		return -EINVAL;
+
+	/* GC consumes an entire table. Validate the exact size before packing. */
+	if (crtc_state->gamma_lut &&
+	    crtc_state->gamma_lut->length !=
+			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut))
+		return -EINVAL;
+
+	if (_dpu_crtc_get_kms(crtc)->catalog == &dpu_sm8150_cfg) {
+		rc = dpu_crtc_check_panel_color(crtc_state, state);
+		if (rc)
+			return rc;
+	}
+
+	/* Keep the DSPP assigned when clearing a LUT on an active CRTC. */
+	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+	    (crtc_state->color_mgmt_changed && !cstate->mixers[0].hw_dspp &&
+	     (crtc_state->degamma_lut || crtc_state->ctm ||
+	     crtc_state->gamma_lut || cstate->panel_color_mode))) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
@@ -1835,8 +2000,17 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
 
-	if (dpu_kms->catalog->dspp_count)
-		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+	if (dpu_kms->catalog->dspp_count) {
+		const struct dpu_dspp_cfg *dspp = &dpu_kms->catalog->dspp[0];
+
+		unsigned int degamma_size = dspp->sblk->igc.version == 0x30001 ?
+			DPU_DEGAMMA_LUT_SIZE : 0;
+		unsigned int gamma_size = dspp->sblk->gc.base ? DPU_GAMMA_LUT_SIZE : 0;
+
+		if (gamma_size)
+			drm_mode_crtc_set_gamma_size(crtc, gamma_size);
+		drm_crtc_enable_color_mgmt(crtc, degamma_size, true, gamma_size);
+	}
 
 	/* save user friendly CRTC name for later */
 	snprintf(dpu_crtc->name, DPU_CRTC_NAME_SIZE, "crtc%u", crtc->base.id);

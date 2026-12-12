@@ -759,8 +759,17 @@ static int soc_pcm_clean(struct snd_soc_pcm_runtime *rtd,
 		}
 	}
 
-	for_each_rtd_dais_reverse(rtd, i, dai)
-		snd_soc_dai_shutdown(dai, substream, rollback);
+	/*
+	 * On a codec-first link, stop the CPU DAI before the codec removes
+	 * the clocks that the CPU DAI needs to shut down.
+	 */
+	if (rtd->dai_link->prepare_codec_first && !rollback) {
+		for_each_rtd_dais(rtd, i, dai)
+			snd_soc_dai_shutdown(dai, substream, rollback);
+	} else {
+		for_each_rtd_dais_reverse(rtd, i, dai)
+			snd_soc_dai_shutdown(dai, substream, rollback);
+	}
 
 	snd_soc_link_shutdown(substream, rollback);
 
@@ -925,6 +934,10 @@ static int __soc_pcm_prepare(struct snd_soc_pcm_runtime *rtd,
 	int i, ret = 0;
 
 	snd_soc_dpcm_mutex_assert_held(rtd);
+
+	if (rtd->dai_link->ops && rtd->dai_link->ops->should_prepare &&
+	    !rtd->dai_link->ops->should_prepare(substream))
+		return 0;
 
 	ret = snd_soc_link_prepare(substream);
 	if (ret < 0)

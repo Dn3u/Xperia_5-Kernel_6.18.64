@@ -1149,6 +1149,8 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	struct wcd_mbhc *mbhc;
 	struct snd_soc_component *component;
 	enum wcd_mbhc_plug_type plug_type = MBHC_PLUG_TYPE_INVALID;
+	enum wcd_mbhc_plug_type last_sample = MBHC_PLUG_TYPE_INVALID;
+	unsigned int stable_samples = 0;
 	unsigned long timeout;
 	int pt_gnd_mic_swap_cnt = 0;
 	int output_mv, cross_conn, hs_threshold, try = 0, micbias_mv;
@@ -1173,22 +1175,33 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	/* Mask ADC COMPLETE interrupt */
 	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
 
-	/* Check for cross connection */
-	do {
-		cross_conn = wcd_check_cross_conn(mbhc);
-		try++;
-	} while (try < mbhc->swap_thr);
+	/*
+	 * The Type-C mux routes MIC and AGND before reporting the accessory.
+	 * The mechanical-jack cross check can sample residual voltage on
+	 * the switched HPH lines during reinsertion. Use the MIC ADC below
+	 * to classify the accessory with this external mux.
+	 */
+	if (!mbhc->cfg->typec_analog_mux) {
+		do {
+			cross_conn = wcd_check_cross_conn(mbhc);
+			try++;
+		} while (try < mbhc->swap_thr);
 
-	if (cross_conn > 0) {
-		plug_type = MBHC_PLUG_TYPE_GND_MIC_SWAP;
-		dev_err(mbhc->dev, "cross connection found, Plug type %d\n",
-			plug_type);
-		goto correct_plug_type;
+		if (cross_conn > 0) {
+			plug_type = MBHC_PLUG_TYPE_GND_MIC_SWAP;
+			dev_err(mbhc->dev, "cross connection found, Plug type %d\n",
+				plug_type);
+			goto correct_plug_type;
+		}
 	}
 
 	/* Find plug type */
 	output_mv = wcd_measure_adc_continuous(mbhc);
 	plug_type = wcd_mbhc_get_plug_from_adc(mbhc, output_mv);
+
+	/* Publish the muxed accessory only after its MIC level settles. */
+	if (mbhc->cfg->typec_analog_mux)
+		goto correct_plug_type;
 
 	/*
 	 * Report plug type if it is either headset or headphone
@@ -1227,6 +1240,10 @@ correct_plug_type:
 		 * btn press/release for HEADSET type during correct work.
 		 */
 		output_mv = wcd_measure_adc_once(mbhc, MUX_CTL_IN2P);
+		if (mbhc->cfg->typec_analog_mux && output_mv < 0) {
+			stable_samples = 0;
+			continue;
+		}
 		plug_type = wcd_mbhc_get_plug_from_adc(mbhc, output_mv);
 		is_pa_on = wcd_mbhc_read_field(mbhc, WCD_MBHC_HPH_PA_EN);
 
@@ -1240,7 +1257,8 @@ correct_plug_type:
 			}
 		}
 
-		if ((output_mv <= hs_threshold) && !is_pa_on) {
+		if (!mbhc->cfg->typec_analog_mux &&
+		    output_mv <= hs_threshold && !is_pa_on) {
 			/* Check for cross connection*/
 			cross_conn = wcd_check_cross_conn(mbhc);
 			if (cross_conn > 0) { /* cross-connection */
@@ -1268,6 +1286,21 @@ correct_plug_type:
 		/* cable is extension cable */
 		if (output_mv > hs_threshold || mbhc->force_linein)
 			plug_type = MBHC_PLUG_TYPE_HIGH_HPH;
+
+		if (mbhc->cfg->typec_analog_mux) {
+			if (last_sample != plug_type)
+				stable_samples = 0;
+			last_sample = plug_type;
+			if (++stable_samples == 3)
+				break;
+		}
+	}
+
+	if (mbhc->cfg->typec_analog_mux) {
+		if (mbhc->hs_detect_work_stop)
+			goto exit;
+		if (stable_samples < 3)
+			plug_type = MBHC_PLUG_TYPE_HEADPHONE;
 	}
 
 	wcd_mbhc_bcs_enable(mbhc, plug_type, true);
@@ -1317,6 +1350,7 @@ exit:
 
 	if (mbhc->mbhc_cb->hph_pull_down_ctrl)
 		mbhc->mbhc_cb->hph_pull_down_ctrl(component, true);
+
 
 	pm_runtime_put_autosuspend(component->dev);
 }

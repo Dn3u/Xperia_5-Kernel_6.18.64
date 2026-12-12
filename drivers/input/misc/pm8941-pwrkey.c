@@ -251,6 +251,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	struct device_node *regmap_node;
 	const __be32 *addr;
 	u32 req_delay, mask, delay_shift;
+	unsigned int status;
 	int error;
 
 	if (of_property_read_u32(pdev->dev.of_node, "debounce", &req_delay))
@@ -379,7 +380,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 
 	error = devm_request_threaded_irq(&pdev->dev, pwrkey->irq,
 					  NULL, pm8941_pwrkey_irq,
-					  IRQF_ONESHOT,
+					  IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					  pwrkey->data->name, pwrkey);
 	if (error) {
 		dev_err(&pdev->dev, "failed requesting IRQ: %d\n", error);
@@ -408,6 +409,16 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pwrkey);
 	device_init_wakeup(&pdev->dev, wakeup);
+
+	/* A key held since power-on has no press edge to report. */
+	if (pwrkey->code == KEY_POWER &&
+	    !regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &status) &&
+	    (status & pwrkey->data->status_bit)) {
+		pwrkey->last_status = true;
+		input_report_key(pwrkey->input, pwrkey->code, 1);
+		input_sync(pwrkey->input);
+	}
+	enable_irq(pwrkey->irq);
 
 	return 0;
 }

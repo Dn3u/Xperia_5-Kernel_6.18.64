@@ -88,3 +88,5 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+
+obj-$(CONFIG_XPERIA_BUILTIN_DTB) += xperia_dtb.o

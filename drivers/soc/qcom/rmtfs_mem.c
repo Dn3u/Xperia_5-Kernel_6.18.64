@@ -3,8 +3,10 @@
  * Copyright (c) 2017 Linaro Ltd.
  */
 
+#include <dt-bindings/firmware/qcom,scm.h>
 #include <linux/kernel.h>
 #include <linux/cdev.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -20,6 +22,26 @@
 #define NUM_MAX_VMIDS		2
 
 static dev_t qcom_rmtfs_mem_major;
+/*
+ * The fixed Sony pool is provisioned after userspace starts, while MPSS is
+ * offline. Keep firmware ownership changes out of the initial probe.
+ */
+static bool stock_memshare_enable;
+/* The fixed device's probe and remove are serialized by its device lock. */
+static bool stock_memshare_tainted;
+
+module_param(stock_memshare_enable, bool, 0600);
+MODULE_PARM_DESC(stock_memshare_enable, "Allow provisioning the fixed Sony modem pool");
+
+/* Boundaries of the overlapping EFS mapping used before kexec. */
+static const struct {
+	phys_addr_t addr;
+	size_t size;
+} stock_memshare_segments[] = {
+	{ 0xefc00000, SZ_2M },
+	{ 0xefe00000, SZ_2M },
+	{ 0xf0000000, SZ_1M },
+};
 
 struct qcom_rmtfs_mem {
 	struct device dev;
@@ -30,6 +52,8 @@ struct qcom_rmtfs_mem {
 	phys_addr_t size;
 
 	unsigned int client_id;
+	bool remote_only;
+	unsigned int stock_segments;
 
 	u64 perms;
 };
@@ -168,6 +192,130 @@ static void qcom_rmtfs_mem_release_device(struct device *dev)
 	kfree(rmtfs_mem);
 }
 
+static int qcom_rmtfs_mem_reclaim(struct qcom_rmtfs_mem *region)
+{
+	struct qcom_scm_vmperm owner = {
+		.vmid = QCOM_SCM_VMID_HLOS,
+		.perm = QCOM_SCM_PERM_RW,
+	};
+
+	int first_error = 0;
+
+	if (!region->stock_segments)
+		return qcom_scm_assign_mem(region->addr, region->size, &region->perms,
+					   &owner, 1);
+
+	while (region->stock_segments) {
+		unsigned int index = --region->stock_segments;
+		u64 source_vm = BIT_ULL(QCOM_SCM_VMID_MSS_MSA);
+		int ret;
+
+		ret = qcom_scm_assign_mem(stock_memshare_segments[index].addr,
+					  stock_memshare_segments[index].size,
+					  &source_vm, &owner, 1);
+		if (ret && !first_error)
+			first_error = ret;
+	}
+	if (first_error)
+		stock_memshare_tainted = true;
+
+	return first_error;
+}
+
+static int qcom_rmtfs_assign_stock_segments(struct platform_device *pdev,
+					   struct qcom_rmtfs_mem *region,
+					   const struct qcom_scm_vmperm *owner)
+{
+	unsigned int index;
+
+	for (index = 0; index < ARRAY_SIZE(stock_memshare_segments); index++) {
+		phys_addr_t addr = stock_memshare_segments[index].addr;
+		phys_addr_t size = stock_memshare_segments[index].size;
+		u64 source_vm = BIT_ULL(QCOM_SCM_VMID_HLOS);
+		int ret;
+
+		msleep(250);
+		ret = qcom_scm_assign_mem(addr, size, &source_vm, owner, 1);
+		if (ret) {
+			dev_err(&pdev->dev, "cannot assign modem memory segment %u: %d\n",
+				index + 1, ret);
+			stock_memshare_tainted = true;
+			if (region->stock_segments && qcom_rmtfs_mem_reclaim(region))
+				dev_err(&pdev->dev, "failed to reclaim split memshare\n");
+			return ret;
+		}
+
+		region->stock_segments++;
+	}
+	region->perms = BIT_ULL(QCOM_SCM_VMID_MSS_MSA);
+	return 0;
+}
+
+static int qcom_rmtfs_mem_publish_remote_only(struct platform_device *pdev,
+					     struct qcom_rmtfs_mem *region)
+{
+	struct device_node *node = pdev->dev.of_node;
+	struct qcom_scm_vmperm owner = {
+		.vmid = QCOM_SCM_VMID_MSS_MSA,
+		.perm = QCOM_SCM_PERM_RW,
+	};
+	bool stock_pool = region->addr == 0xefc00000;
+	void *mapping;
+	u32 vmid;
+	int ret;
+
+	if (region->client_id != 2 || region->size != SZ_4M + SZ_1M ||
+	    !IS_ALIGNED(region->addr, SZ_2M) ||
+	    of_property_count_u32_elems(node, "qcom,vmid") != 1 ||
+	    of_property_read_u32(node, "qcom,vmid", &vmid) ||
+	    vmid != owner.vmid)
+		return -EINVAL;
+
+	if (stock_pool && !READ_ONCE(stock_memshare_enable))
+		return -ENODEV;
+	if (stock_pool && stock_memshare_tainted)
+		return -EIO;
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+
+	mapping = memremap(region->addr, region->size, MEMREMAP_WC);
+	if (!mapping)
+		return -ENOMEM;
+	memset(mapping, 0, region->size);
+	wmb();
+	if (stock_pool && memchr_inv(mapping, 0, region->size)) {
+		memunmap(mapping);
+		return -EIO;
+	}
+	memunmap(mapping);
+
+	if (stock_pool) {
+		ret = qcom_rmtfs_assign_stock_segments(pdev, region, &owner);
+	} else {
+		region->perms = BIT_ULL(QCOM_SCM_VMID_HLOS);
+		ret = qcom_scm_assign_mem(region->addr, region->size, &region->perms,
+					  &owner, 1);
+	}
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "assign modem-only memory failed\n");
+
+	/* Publish the address and size without creating a CPU-accessible char device. */
+	ret = device_add(&region->dev);
+	if (ret) {
+		int reclaim = qcom_rmtfs_mem_reclaim(region);
+
+		if (reclaim)
+			dev_err(&pdev->dev, "failed to reclaim modem-only memory: %d\n",
+				reclaim);
+		return ret;
+	}
+
+	dev_set_drvdata(&pdev->dev, region);
+	dev_info(&pdev->dev, "assigned %pa bytes to modem only at %pa\n",
+		 &region->size, &region->addr);
+	return 0;
+}
+
 static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -199,6 +347,7 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	rmtfs_mem->addr = rmem->base;
 	rmtfs_mem->client_id = client_id;
 	rmtfs_mem->size = rmem->size;
+	rmtfs_mem->remote_only = of_property_read_bool(node, "sony,memshare-remote-only");
 
 	/*
 	 * If requested, discard the first and last 4k block in order to ensure
@@ -214,6 +363,19 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	rmtfs_mem->dev.groups = qcom_rmtfs_mem_groups;
 	rmtfs_mem->dev.release = qcom_rmtfs_mem_release_device;
 
+	ret = dev_set_name(&rmtfs_mem->dev, "qcom_rmtfs_mem%d", client_id);
+	if (ret)
+		goto put_device;
+	rmtfs_mem->dev.id = client_id;
+	rmtfs_mem->dev.class = &rmtfs_class;
+
+	if (rmtfs_mem->remote_only) {
+		ret = qcom_rmtfs_mem_publish_remote_only(pdev, rmtfs_mem);
+		if (ret)
+			goto put_device;
+		return 0;
+	}
+
 	rmtfs_mem->base = devm_memremap(&rmtfs_mem->dev, rmtfs_mem->addr,
 					rmtfs_mem->size, MEMREMAP_WC);
 	if (IS_ERR(rmtfs_mem->base)) {
@@ -225,9 +387,6 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 	cdev_init(&rmtfs_mem->cdev, &qcom_rmtfs_mem_fops);
 	rmtfs_mem->cdev.owner = THIS_MODULE;
 
-	dev_set_name(&rmtfs_mem->dev, "qcom_rmtfs_mem%d", client_id);
-	rmtfs_mem->dev.id = client_id;
-	rmtfs_mem->dev.class = &rmtfs_class;
 	rmtfs_mem->dev.devt = MKDEV(MAJOR(qcom_rmtfs_mem_major), client_id);
 
 	ret = cdev_device_add(&rmtfs_mem->cdev, &rmtfs_mem->dev);
@@ -293,17 +452,18 @@ put_device:
 static void qcom_rmtfs_mem_remove(struct platform_device *pdev)
 {
 	struct qcom_rmtfs_mem *rmtfs_mem = dev_get_drvdata(&pdev->dev);
-	struct qcom_scm_vmperm perm;
+	int ret;
 
 	if (rmtfs_mem->perms) {
-		perm.vmid = QCOM_SCM_VMID_HLOS;
-		perm.perm = QCOM_SCM_PERM_RW;
-
-		qcom_scm_assign_mem(rmtfs_mem->addr, rmtfs_mem->size,
-				    &rmtfs_mem->perms, &perm, 1);
+		ret = qcom_rmtfs_mem_reclaim(rmtfs_mem);
+		if (ret)
+			dev_err(&pdev->dev, "failed to reclaim shared memory: %d\n", ret);
 	}
 
-	cdev_device_del(&rmtfs_mem->cdev, &rmtfs_mem->dev);
+	if (rmtfs_mem->remote_only)
+		device_del(&rmtfs_mem->dev);
+	else
+		cdev_device_del(&rmtfs_mem->cdev, &rmtfs_mem->dev);
 	put_device(&rmtfs_mem->dev);
 }
 

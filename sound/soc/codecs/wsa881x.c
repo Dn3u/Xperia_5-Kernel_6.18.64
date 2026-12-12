@@ -3,16 +3,23 @@
 // Copyright (c) 2019, Linaro Limited
 
 #include <linux/bitops.h>
+#include <linux/devm-helpers.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
 #include <linux/soundwire/sdw_type.h>
 #include <sound/soc.h>
+#include "wsa881x.h"
 #include <sound/tlv.h>
 
 #define WSA881X_DIGITAL_BASE		0x3000
@@ -332,11 +339,6 @@ static const struct reg_default wsa881x_defaults[] = {
 	{ WSA881X_SPKR_PROT_FE_VSENSE_BIAS_SET1, 0x4D },
 	{ WSA881X_SPKR_PROT_SAR, 0x00 },
 	{ WSA881X_SPKR_STATUS3, 0x00 },
-};
-
-static const struct reg_sequence wsa881x_pre_pmu_pa_2_0[] = {
-	{ WSA881X_SPKR_DRV_GAIN, 0x41, 0 },
-	{ WSA881X_SPKR_MISC_CTL1, 0x87, 0 },
 };
 
 static const struct reg_sequence wsa881x_vi_txfe_en_2_0[] = {
@@ -665,6 +667,17 @@ enum {
  * WSA881X codec needs to be defined here.
  */
 struct wsa881x_priv {
+	struct delayed_work resume_pa_work;
+	struct mutex pa_lock;
+	bool bahamut;
+	bool pa_enabled;
+	bool stream_muted;
+	bool output_muted;
+	bool gain_limited;
+	unsigned int saved_gain;
+	bool resume_pending;
+	bool resume_complete;
+	unsigned long resume_deadline;
 	struct regmap *regmap;
 	struct device *dev;
 	struct sdw_slave *slave;
@@ -738,6 +751,27 @@ static int wsa881x_component_probe(struct snd_soc_component *comp)
 
 	snd_soc_component_init_regmap(comp, wsa881x->regmap);
 
+	/* Bahamut wires each amplifier to a dedicated playback data port. */
+	if (of_device_is_compatible(comp->card->dev->of_node, "sony,bahamut-sndcard"))
+		wsa881x->port_enable[WSA881X_PORT_DAC] = true;
+
+	return 0;
+}
+
+static int wsa881x_write_pa_gain(struct wsa881x_priv *wsa881x, unsigned int gain)
+{
+	int step, ret;
+	int first_step = gain > G_4P5DB ? G_0DB : gain + 3;
+
+	/* Ramp the PA gain on the hardware's one-millisecond steps. */
+	usleep_range(1000, 1010);
+	for (step = first_step; step >= (int)gain; step--) {
+		ret = regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_GAIN,
+					 WSA881X_SPKR_PAG_GAIN_MASK, step << 4);
+		if (ret < 0)
+			return ret;
+		usleep_range(1000, 1010);
+	}
 	return 0;
 }
 
@@ -745,46 +779,74 @@ static int wsa881x_put_pa_gain(struct snd_kcontrol *kc,
 			       struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *comp = snd_soc_kcontrol_component(kc);
-	struct soc_mixer_control *mc =
-			(struct soc_mixer_control *)kc->private_value;
-	int max = mc->max;
-	unsigned int mask = (1 << fls(max)) - 1;
-	int val, ret, min_gain, max_gain;
+	struct wsa881x_priv *wsa881x = snd_soc_component_get_drvdata(comp);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kc->private_value;
+	long value = ucontrol->value.integer.value[0];
+	unsigned int gain;
+	int pm, ret;
 
-	ret = pm_runtime_resume_and_get(comp->dev);
-	if (ret < 0 && ret != -EACCES)
-		return ret;
+	if (value < 0 || value > mc->max)
+		return -EINVAL;
 
-	max_gain = (max - ucontrol->value.integer.value[0]) & mask;
-	/*
-	 * Gain has to set incrementally in 4 steps
-	 * as per HW sequence
-	 */
-	if (max_gain > G_4P5DB)
-		min_gain = G_0DB;
-	else
-		min_gain = max_gain + 3;
-	/*
-	 * 1ms delay is needed before change in gain
-	 * as per HW requirement.
-	 */
-	usleep_range(1000, 1010);
+	pm = pm_runtime_resume_and_get(comp->dev);
+	if (pm < 0 && pm != -EACCES)
+		return pm;
 
-	for (val = min_gain; max_gain <= val; val--) {
-		ret = snd_soc_component_update_bits(comp,
-			      WSA881X_SPKR_DRV_GAIN,
-			      WSA881X_SPKR_PAG_GAIN_MASK,
-			      val << 4);
-		if (ret < 0)
-			dev_err(comp->dev, "Failed to change PA gain");
+	gain = mc->max - value;
+	if (wsa881x->bahamut)
+		mutex_lock(&wsa881x->pa_lock);
 
-		usleep_range(1000, 1010);
+	if (wsa881x->gain_limited) {
+		ret = wsa881x->saved_gain != gain;
+		wsa881x->saved_gain = gain;
+	} else {
+		ret = wsa881x_write_pa_gain(wsa881x, gain);
+		if (!ret)
+			ret = 1;
 	}
 
-	pm_runtime_put_autosuspend(comp->dev);
+	if (wsa881x->bahamut)
+		mutex_unlock(&wsa881x->pa_lock);
+	if (pm >= 0)
+		pm_runtime_put_autosuspend(comp->dev);
 
-	return 1;
+	return ret;
 }
+
+int wsa881x_limit_pa_gain(struct snd_soc_dai *dai, bool enable)
+{
+	struct wsa881x_priv *wsa881x = dev_get_drvdata(dai->dev);
+	unsigned int reg;
+	int ret = 0;
+
+	if (!wsa881x->bahamut)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wsa881x->pa_lock);
+	if (wsa881x->gain_limited == enable)
+		goto out;
+
+	ret = pm_runtime_resume_and_get(wsa881x->dev);
+	if (ret < 0)
+		goto out;
+
+	if (enable) {
+		ret = regmap_read(wsa881x->regmap, WSA881X_SPKR_DRV_GAIN, &reg);
+		if (ret < 0)
+			goto put;
+		wsa881x->saved_gain = (reg & WSA881X_SPKR_PAG_GAIN_MASK) >> 4;
+	}
+
+	ret = wsa881x_write_pa_gain(wsa881x, enable ? G_0DB : wsa881x->saved_gain);
+	if (!ret)
+		wsa881x->gain_limited = enable;
+put:
+	pm_runtime_put_autosuspend(wsa881x->dev);
+out:
+	mutex_unlock(&wsa881x->pa_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wsa881x_limit_pa_gain);
 
 static int wsa881x_get_port(struct snd_kcontrol *kcontrol,
 			    struct snd_ctl_elem_value *ucontrol)
@@ -920,18 +982,34 @@ static int wsa881x_spkr_pa_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct wsa881x_priv *wsa881x = snd_soc_component_get_drvdata(comp);
+	unsigned int gain;
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		snd_soc_component_update_bits(comp, WSA881X_SPKR_OCP_CTL,
 					      WSA881X_SPKR_OCP_MASK,
 					      WSA881X_SPKR_OCP_EN);
-		regmap_multi_reg_write(wsa881x->regmap, wsa881x_pre_pmu_pa_2_0,
-				       ARRAY_SIZE(wsa881x_pre_pmu_pa_2_0));
+		if (wsa881x->bahamut)
+			mutex_lock(&wsa881x->pa_lock);
 
-		snd_soc_component_update_bits(comp, WSA881X_SPKR_DRV_GAIN,
-					      WSA881X_PA_GAIN_SEL_MASK,
-					      WSA881X_PA_GAIN_SEL_REG);
+		/* The normal power-up sequence must preserve the active call limit. */
+		gain = wsa881x->gain_limited ? (G_0DB << 4) | 1 : 0x41;
+		ret = regmap_write(wsa881x->regmap, WSA881X_SPKR_DRV_GAIN, gain);
+		if (wsa881x->bahamut)
+			mutex_unlock(&wsa881x->pa_lock);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_write(wsa881x->regmap, WSA881X_SPKR_MISC_CTL1, 0x87);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_GAIN,
+					 WSA881X_PA_GAIN_SEL_MASK,
+					 WSA881X_PA_GAIN_SEL_REG);
+		if (ret < 0)
+			return ret;
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		if (wsa881x->port_prepared[WSA881X_PORT_VISENSE]) {
@@ -1018,19 +1096,112 @@ static int wsa881x_set_sdw_stream(struct snd_soc_dai *dai,
 	return 0;
 }
 
+#define WSA881X_BAHAMUT_PA_SETTLE_MS 300
+#define WSA881X_BAHAMUT_RESUME_TIMEOUT (8 * HZ)
+
+static int wsa881x_set_pa_enabled(struct wsa881x_priv *wsa881x, bool enabled)
+{
+	int ret;
+
+	ret = regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_EN,
+				 BIT(7), enabled ? BIT(7) : 0);
+	if (!ret)
+		WRITE_ONCE(wsa881x->pa_enabled, enabled);
+
+	return ret;
+}
+
+static void wsa881x_resume_pa(struct work_struct *work)
+{
+	struct wsa881x_priv *wsa881x = container_of(to_delayed_work(work),
+						  struct wsa881x_priv, resume_pa_work);
+	int ret;
+
+	/* A new mute or power transition can invalidate deferred work. */
+	ret = pm_runtime_get_if_active(wsa881x->dev);
+	if (ret <= 0)
+		return;
+
+	ret = wsa881x_set_pa_enabled(wsa881x, !READ_ONCE(wsa881x->stream_muted) &&
+				     !READ_ONCE(wsa881x->output_muted));
+	pm_runtime_put_autosuspend(wsa881x->dev);
+	if (ret) {
+		dev_err(wsa881x->dev, "Could not restore speaker amplifier: %d\n", ret);
+		return;
+	}
+
+	WRITE_ONCE(wsa881x->resume_pending, false);
+}
+
+/* Caller serializes stream mute and the board's output selection. */
+static int wsa881x_update_pa(struct wsa881x_priv *wsa881x)
+{
+	bool mute = wsa881x->stream_muted || wsa881x->output_muted;
+
+	cancel_delayed_work_sync(&wsa881x->resume_pa_work);
+	if (wsa881x->resume_complete &&
+	    time_after_eq(jiffies, wsa881x->resume_deadline))
+		WRITE_ONCE(wsa881x->resume_pending, false);
+
+	if (!mute && READ_ONCE(wsa881x->resume_pending)) {
+		/* Keep the existing SoundWire resume settling time. */
+		queue_delayed_work(system_freezable_wq, &wsa881x->resume_pa_work,
+				   msecs_to_jiffies(WSA881X_BAHAMUT_PA_SETTLE_MS));
+		return 0;
+	}
+
+	return wsa881x_set_pa_enabled(wsa881x, !mute);
+}
+
 static int wsa881x_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct wsa881x_priv *wsa881x = dev_get_drvdata(dai->dev);
+	int ret;
 
-	if (mute)
-		regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_EN, 0x80,
-				   0x00);
-	else
-		regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_EN, 0x80,
-				   0x80);
+	if (!wsa881x->bahamut) {
+		regmap_update_bits(wsa881x->regmap, WSA881X_SPKR_DRV_EN,
+				   BIT(7), mute ? 0 : BIT(7));
+		return 0;
+	}
 
-	return 0;
+	mutex_lock(&wsa881x->pa_lock);
+	WRITE_ONCE(wsa881x->stream_muted, mute);
+	ret = wsa881x_update_pa(wsa881x);
+	mutex_unlock(&wsa881x->pa_lock);
+
+	return ret;
 }
+
+int wsa881x_set_output_mute(struct snd_soc_dai *dai, bool mute)
+{
+	struct wsa881x_priv *wsa881x = dev_get_drvdata(dai->dev);
+	int ret = 0, active;
+
+	if (!wsa881x->bahamut)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&wsa881x->pa_lock);
+	if (wsa881x->output_muted == mute)
+		goto out;
+
+	WRITE_ONCE(wsa881x->output_muted, mute);
+	if (wsa881x->stream_muted)
+		goto out;
+
+	active = pm_runtime_get_if_active(wsa881x->dev);
+	if (active > 0) {
+		ret = wsa881x_update_pa(wsa881x);
+		pm_runtime_put_autosuspend(wsa881x->dev);
+	} else if (active < 0) {
+		ret = active;
+	}
+	if (ret < 0)
+		WRITE_ONCE(wsa881x->output_muted, !mute);
+out:
+	mutex_unlock(&wsa881x->pa_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wsa881x_set_output_mute);
 
 static const struct snd_soc_dai_ops wsa881x_dai_ops = {
 	.hw_params = wsa881x_hw_params,
@@ -1116,6 +1287,27 @@ static int wsa881x_probe(struct sdw_slave *pdev,
 {
 	struct wsa881x_priv *wsa881x;
 	struct device *dev = &pdev->dev;
+	u32 port_map[WSA881X_MAX_SWR_PORTS];
+	int i, ports, ret;
+
+	if (device_property_present(dev, "qcom,port-mapping")) {
+		ports = device_property_count_u32(dev, "qcom,port-mapping");
+		if (ports <= 0 || ports > WSA881X_MAX_SWR_PORTS)
+			return dev_err_probe(dev, -EINVAL, "Invalid port mapping size\n");
+
+		/* The codec data port numbers start at 1. */
+		ret = device_property_read_u32_array(dev, "qcom,port-mapping",
+						     port_map, ports);
+		if (ret)
+			return dev_err_probe(dev, ret, "Could not read port mapping\n");
+
+		for (i = 0; i < ports; i++)
+			if (!SDW_VALID_PORT_RANGE(port_map[i]))
+				return dev_err_probe(dev, -EINVAL, "Invalid SoundWire port %u\n",
+						     port_map[i]);
+
+		memcpy(&pdev->m_port_map[1], port_map, ports * sizeof(*port_map));
+	}
 
 	wsa881x = devm_kzalloc(dev, sizeof(*wsa881x), GFP_KERNEL);
 	if (!wsa881x)
@@ -1165,6 +1357,16 @@ static int wsa881x_probe(struct sdw_slave *pdev,
 	if (IS_ERR(wsa881x->regmap))
 		return dev_err_probe(dev, PTR_ERR(wsa881x->regmap), "regmap_init failed\n");
 
+	wsa881x->bahamut = of_machine_is_compatible("sony,bahamut-generic");
+	if (wsa881x->bahamut) {
+		mutex_init(&wsa881x->pa_lock);
+		wsa881x->stream_muted = true;
+		ret = devm_delayed_work_autocancel(dev, &wsa881x->resume_pa_work,
+						  wsa881x_resume_pa);
+		if (ret)
+			return ret;
+	}
+
 	pm_runtime_set_autosuspend_delay(dev, 3000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_mark_last_busy(dev);
@@ -1213,7 +1415,39 @@ static int wsa881x_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static int wsa881x_prepare_system_sleep(struct device *dev)
+{
+	struct wsa881x_priv *wsa881x = dev_get_drvdata(dev);
+	bool pending;
+
+	if (!wsa881x->bahamut)
+		return 0;
+
+	mutex_lock(&wsa881x->pa_lock);
+	pending = cancel_delayed_work_sync(&wsa881x->resume_pa_work);
+	WRITE_ONCE(wsa881x->resume_pending, READ_ONCE(wsa881x->pa_enabled) || pending);
+	wsa881x->resume_complete = false;
+	mutex_unlock(&wsa881x->pa_lock);
+
+	return 0;
+}
+
+static void wsa881x_complete_system_sleep(struct device *dev)
+{
+	struct wsa881x_priv *wsa881x = dev_get_drvdata(dev);
+
+	if (!wsa881x->bahamut)
+		return;
+
+	mutex_lock(&wsa881x->pa_lock);
+	wsa881x->resume_deadline = jiffies + WSA881X_BAHAMUT_RESUME_TIMEOUT;
+	wsa881x->resume_complete = true;
+	mutex_unlock(&wsa881x->pa_lock);
+}
+
 static const struct dev_pm_ops wsa881x_pm_ops = {
+	.prepare = pm_sleep_ptr(wsa881x_prepare_system_sleep),
+	.complete = pm_sleep_ptr(wsa881x_complete_system_sleep),
 	RUNTIME_PM_OPS(wsa881x_runtime_suspend, wsa881x_runtime_resume, NULL)
 };
 
