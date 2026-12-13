@@ -16,6 +16,7 @@
 #define PON_SUBTYPE_GEN2_PRIMARY	0x04
 #define PON_GEN2_PON_REASON		0xc0
 #define PON_GEN2_WARM_REASON		0xc2
+#define PON_REASON_HARD_RESET		BIT(0)
 #define PON_REASON_DC_CHG		BIT(3)
 #define PON_REASON_USB_CHG		BIT(4)
 #define PON_REASON_CBLPWR		BIT(6)
@@ -84,7 +85,8 @@ static ssize_t power_on_source_show(struct device *dev,
 	if (ret)
 		return ret;
 
-	if (warm)
+	/* A hardware reset can clear the warm reason and set PON reason 0. */
+	if (warm || (reason & PON_REASON_HARD_RESET))
 		return sysfs_emit(buf, "restart\n");
 	if (reason & PON_REASON_KPDPWR)
 		return sysfs_emit(buf, "power-key\n");
