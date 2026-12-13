@@ -93,6 +93,15 @@
 };
 
 &tlmm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&panel_reset_hold>;
+
+	/* Keep the OLED in reset until the DSI panel driver prepares it. */
+	panel_reset_hold: panel-reset-hold-state {
+		pins = "gpio6";
+		output-low;
+	};
+
 	ts_default: touchscreen-default-state {
 		pins = "gpio54", "gpio122";
 		function = "gpio";
@@ -127,6 +136,7 @@
 	bahamut_panel: panel@0 {
 		compatible = "sony,bahamut-panel";
 		reg = <0>;
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
 
 		port {
 			bahamut_panel_in: endpoint {

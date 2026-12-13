@@ -112,7 +112,8 @@ static int bahamut_prepare(struct drm_panel *panel)
 	}
 
 	if (ctx->reset_gpio) {
-		ret = gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		/* Preserve the pin's boot state until the first modeset. */
+		ret = gpiod_direction_output(ctx->reset_gpio, 1);
 		if (ret)
 			goto disable_supplies;
 		usleep_range(1000, 2000);
@@ -324,7 +325,7 @@ static int bahamut_probe(struct mipi_dsi_device *dsi)
 	else
 		ctx->num_supplies = ARRAY_SIZE(ctx->supplies);
 
-	ctx->reset_gpio = devm_gpiod_get_optional(&dsi->dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get_optional(&dsi->dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return PTR_ERR(ctx->reset_gpio);
 
